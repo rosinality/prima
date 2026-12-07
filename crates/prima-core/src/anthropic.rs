@@ -378,10 +378,7 @@ impl Dialect for AnthropicDialect {
                     (Some("assistant"), Some("text")) => {
                         out.push(Shown::Assistant(b["text"].as_str().unwrap_or_default().into()))
                     }
-                    (Some("assistant"), Some("tool_use")) => out.push(Shown::Call {
-                        id: b["id"].as_str().unwrap_or_default().into(),
-                        input: b["input"].clone(),
-                    }),
+                    (Some("assistant"), Some("tool_use")) => out.push(Shown::call(b["id"].as_str().unwrap_or_default(), b["input"].clone())),
                     _ => {}
                 }
             }

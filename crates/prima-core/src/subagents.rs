@@ -553,6 +553,8 @@ impl Manager {
         let sid = match existing {
             Some(sid) => {
                 conn.request("session/load", json!({"sessionId": sid, "cwd": c.cwd, "mcpServers": []})).await?;
+                // The load replays its conversation; that is not this turn's reply.
+                c.reply.lock().unwrap().clear();
                 sid
             }
             None => {

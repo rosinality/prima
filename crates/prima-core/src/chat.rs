@@ -333,10 +333,10 @@ impl Dialect for ChatDialect {
                         out.push(Shown::Assistant(t));
                     }
                     for c in m["tool_calls"].as_array().into_iter().flatten() {
-                        out.push(Shown::Call {
-                            id: c["id"].as_str().unwrap_or_default().into(),
-                            input: parse_arguments(c["function"]["arguments"].as_str().unwrap_or("")),
-                        });
+                        out.push(Shown::call(
+                            c["id"].as_str().unwrap_or_default(),
+                            parse_arguments(c["function"]["arguments"].as_str().unwrap_or("")),
+                        ));
                     }
                 }
                 _ => {}

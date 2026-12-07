@@ -1080,15 +1080,16 @@ fn restore_history(app: &mut App, shown: &[prima_core::api::Shown]) {
             Shown::User(t) if !t.starts_with("<context>") && !t.starts_with("[harness]") => app.items.push(Item::User(t.clone())),
             Shown::User(_) => {}
             Shown::Assistant(t) => app.items.push(Item::Assistant(t.clone())),
-            Shown::Call { id, input } => app.items.push(Item::Tool {
+            Shown::Call { id, input, ran, how, result } => app.items.push(Item::Tool {
                 id: id.clone(),
                 command: input["command"].as_str().unwrap_or_default().into(),
                 escalate: input["escalate"].as_bool().unwrap_or(false),
-                how: None,
-                ran: Some(true),
-                result: Some(String::new()),
-                ok: true,
+                how: how.clone(),
+                ran: Some(ran.unwrap_or(true)),
+                result: Some(result.as_ref().map(|r| r.0.clone()).unwrap_or_default()),
+                ok: *ran != Some(false) && result.as_ref().is_none_or(|r| r.1),
             }),
+            Shown::Note(t) => app.items.push(Item::Notice(t.clone())),
         }
     }
     if !app.items.is_empty() {

@@ -13,6 +13,7 @@ pub mod config;
 pub mod fake;
 pub mod gate;
 pub mod hooks;
+pub mod journal;
 pub mod ledger;
 pub mod mcp;
 pub mod meter;

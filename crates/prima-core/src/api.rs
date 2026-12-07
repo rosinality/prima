@@ -114,7 +114,17 @@ pub struct ToolResult {
 pub enum Shown {
     User(String),
     Assistant(String),
-    Call { id: String, input: Value },
+    /// A command: whether it ran and how it was decided, and its output and whether it succeeded, when known.
+    Call { id: String, input: Value, ran: Option<bool>, how: Option<String>, result: Option<(String, bool)> },
+    /// Something the harness did to the conversation (an edit, a compaction, a subagent's report).
+    Note(String),
+}
+
+impl Shown {
+    /// A command as a transcript shows it: what ran, not how it went.
+    pub fn call(id: &str, input: Value) -> Self {
+        Shown::Call { id: id.into(), input, ran: None, how: None, result: None }
+    }
 }
 
 /// How one service's transcript format is read and extended.

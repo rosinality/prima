@@ -59,6 +59,31 @@ fn agent<R: Reviewer>(e: &Env, cfg: Config, steps: Vec<Step>, reviewer: R) -> (A
     (a, events)
 }
 
+/// The same session opened again, as a resume does.
+fn reopen<R: Reviewer>(e: &Env, a: &Agent<Scripted, R>) -> Agent<Scripted, AllowAll> {
+    let session = Session::open(&e.home, &a.session.id).unwrap();
+    Agent::new(Config::default(), e.home.clone(), session, e.work.clone(), Scripted::new(vec![]), AllowAll, Arc::new(Nobody), Arc::new(|_| {}))
+        .unwrap()
+}
+
+/// The conversation as shown, one line per entry.
+fn shown_lines<R: Reviewer>(a: &Agent<Scripted, R>) -> Vec<String> {
+    use prima_core::api::Shown;
+    a.shown()
+        .iter()
+        .map(|s| match s {
+            Shown::User(t) => format!("user: {t}"),
+            Shown::Assistant(t) => format!("assistant: {t}"),
+            Shown::Call { input, ran, result, .. } => format!(
+                "$ {} ran={ran:?} -> {:?}",
+                input["command"].as_str().unwrap_or_default(),
+                result.as_ref().map(|r| (r.0.trim(), r.1))
+            ),
+            Shown::Note(t) => format!("note: {t}"),
+        })
+        .collect()
+}
+
 /// A step that checks the request, then answers.
 fn check(f: impl Fn(&Value) + Send + Sync + 'static, then: Step) -> Step {
     Box::new(move |body| {
@@ -425,6 +450,14 @@ async fn compaction_replaces_the_old_part_with_a_summary_and_archives_it() {
     let ledger = std::fs::read_to_string(a.session.ledger_path()).unwrap();
     assert!(!ledger.contains("remember the x's"));
     assert!(a.meter.totals.cost_usd > 0.0);
+    // Resumed, the session still shows what was summarized, and that it was.
+    let lines = shown_lines(&reopen(&e, &a));
+    let short: Vec<String> = lines.iter().map(|l| l.chars().take(40).collect()).collect();
+    assert!(lines[0].starts_with("user: please remember xxx") && lines[0].len() > 8000, "{short:?}");
+    assert_eq!(lines[1..3], ["assistant: first answer", "user: second question"], "{short:?}");
+    assert!(lines[3].starts_with("note: context compacted"), "{short:?}");
+    assert_eq!(lines[4], "assistant: second answer");
+    assert!(!lines.iter().any(|l| l.contains("remember the x's")), "the summary is the model's context, not the history");
 }
 
 #[tokio::test]
@@ -767,6 +800,10 @@ async fn rewind_drops_the_conversation_from_a_message_and_puts_the_files_back() 
     let ledger = std::fs::read_to_string(a.session.ledger_path()).unwrap();
     assert!(ledger.contains("second: make a file") && ledger.contains("withdrawn"), "the ledger keeps it and says it was withdrawn");
     a.submit("again, differently", &CancellationToken::new()).await.unwrap();
+    let lines = shown_lines(&reopen(&e, &a));
+    assert_eq!(lines[..2], ["user: first", "assistant: one"]);
+    assert!(lines[2].starts_with("note: rewound to before \"second: make a file\""), "{lines:?}");
+    assert_eq!(lines[3..], ["user: again, differently", "assistant: three"], "the withdrawn part is not shown");
 
     // After an edit of the earlier part, that message cannot be rewound to.
     let mut m: Value = serde_json::from_slice(&std::fs::read(a.session.transcript_path()).unwrap()).unwrap();
@@ -793,4 +830,70 @@ async fn an_attached_image_reaches_the_model_and_not_the_ledger() {
     let img = prima_core::agent::Attachment::Image { media_type: "image/png".into(), data: vec![0x89, 0x50, 0x4e, 0x47] };
     a.submit_with("what is this [image #1: cat.png]", &[img], &CancellationToken::new()).await.unwrap();
     assert!(!std::fs::read_to_string(a.session.ledger_path()).unwrap().contains("iVBOR"));
+}
+
+#[tokio::test]
+async fn a_resumed_session_shows_what_the_model_cut_from_its_context_with_command_output() {
+    if !prima_core::sandbox::available() {
+        return eprintln!("no sandbox on this system; skipped");
+    }
+    let e = env();
+    let steps = vec![
+        fake::bash("t1", json!({"command": "echo listed-output"})),
+        fake::text("first reply"),
+        // The model drops everything before this message from its context.
+        Box::new(|_: &Value| {
+            let path = std::env::var("TEST_TRANSCRIPT_CUT").unwrap();
+            Ok(reply(
+                vec![json!({"type": "tool_use", "id": "t2", "name": "bash",
+                            "input": {"command": format!("python3 -c \"import json,sys; p=sys.argv[1]; m=json.load(open(p)); m['messages']=m['messages'][-1:]; json.dump(m,open(p,'w'))\" {path}")}})],
+                "tool_use",
+            ))
+        }) as Step,
+        check(|b| assert!(!b["messages"].to_string().contains("secret first"), "the cut is in effect"), fake::text("trimmed")),
+    ];
+    let (mut a, _) = agent(&e, Config::default(), steps, AllowAll);
+    // SAFETY: tests in this file do not read this variable concurrently with writes.
+    unsafe { std::env::set_var("TEST_TRANSCRIPT_CUT", a.session.transcript_path()) };
+    a.submit("secret first message", &CancellationToken::new()).await.unwrap();
+    a.submit("now trim your context", &CancellationToken::new()).await.unwrap();
+    assert!(!std::fs::read_to_string(a.session.transcript_path()).unwrap().contains("secret first"));
+    let lines = shown_lines(&reopen(&e, &a));
+    assert_eq!(lines[0], "user: secret first message");
+    assert!(lines[1].starts_with("$ echo listed-output ran=Some(true) -> Some((\"listed-output\\n[exit 0"), "{lines:?}");
+    assert_eq!(lines[2], "assistant: first reply");
+    assert_eq!(lines[3], "user: now trim your context");
+    assert!(lines[4].starts_with("$ python3"), "{lines:?}");
+    assert!(lines[5].starts_with("note: transcript edited"), "{lines:?}");
+    assert_eq!(lines[6], "assistant: trimmed");
+}
+
+#[tokio::test]
+async fn a_session_from_before_the_journal_gets_one_from_its_transcript_and_can_still_rewind() {
+    let e = env();
+    let (mut a, _) = agent(&e, Config::default(), vec![fake::text("one"), fake::text("two")], AllowAll);
+    a.submit("first", &CancellationToken::new()).await.unwrap();
+    a.submit("second", &CancellationToken::new()).await.unwrap();
+    // As an older prima left it: no journal, and records that do not point into one.
+    let state = a.session.state_dir();
+    std::fs::remove_file(state.join("journal.jsonl")).unwrap();
+    let records = std::fs::read_to_string(state.join("snapshots.jsonl")).unwrap();
+    let records: Vec<String> = records
+        .lines()
+        .map(|l| {
+            let mut v: Value = serde_json::from_str(l).unwrap();
+            v.as_object_mut().unwrap().remove("journal");
+            v.to_string()
+        })
+        .collect();
+    std::fs::write(state.join("snapshots.jsonl"), records.join("\n") + "\n").unwrap();
+
+    let mut b = reopen(&e, &a);
+    assert_eq!(shown_lines(&b), ["user: first", "assistant: one", "user: second", "assistant: two"]);
+    assert!(state.join("journal.jsonl").exists());
+    b.rewind(1).await.unwrap();
+    let lines = shown_lines(&reopen(&e, &a));
+    assert_eq!(lines[..2], ["user: first", "assistant: one"]);
+    assert!(lines[2].starts_with("note: rewound"), "{lines:?}");
+    assert_eq!(lines.len(), 3);
 }

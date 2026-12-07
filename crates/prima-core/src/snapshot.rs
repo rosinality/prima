@@ -43,6 +43,9 @@ pub struct Record {
     pub messages: usize,
     #[serde(default)]
     pub prefix: String,
+    /// Where the message begins in the session's journal; none for a message from before the journal.
+    #[serde(default)]
+    pub journal: Option<usize>,
 }
 
 fn folder_key(workdir: &Path) -> String {

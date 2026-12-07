@@ -854,7 +854,13 @@ fn an_editor_runs_prima_over_acp() {
     assert!(r.get("error").is_none(), "{r}");
     let replayed: Vec<&Value> = acp.seen.iter().filter(|v| v["method"] == "session/update").map(|v| &v["params"]["update"]).collect();
     assert!(replayed.iter().any(|u| u["sessionUpdate"] == "user_message_chunk" && u["content"]["text"] == "write a.txt"), "{replayed:?}");
-    assert!(replayed.iter().any(|u| u["sessionUpdate"] == "tool_call" && u["toolCallId"] == "c1"));
+    assert!(replayed.iter().any(|u| u["sessionUpdate"] == "tool_call" && u["toolCallId"] == "c1" && u["status"] == "completed"), "{replayed:?}");
+    // How each command went is replayed too: the one the editor refused shows as not run.
+    assert!(
+        replayed.iter().any(|u| u["sessionUpdate"] == "tool_call" && u["status"] == "failed"
+            && u["content"][0]["content"]["text"].as_str().is_some_and(|t| t.starts_with("Not run"))),
+        "{replayed:?}"
+    );
     let err = acp.call(2, "nonsense/method", json!({}));
     assert_eq!(err["error"]["code"], -32601);
 }

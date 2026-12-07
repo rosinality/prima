@@ -452,9 +452,17 @@ never as HTML.
 ~/.prima/sessions/<id>/context/transcript.json   the model's context (the provider's format); it may edit it
 ~/.prima/sessions/<id>/context/outputs/          full output of every command
 ~/.prima/sessions/<id>/state/                     ledger, meter, provider, last accepted transcript: harness only
+~/.prima/sessions/<id>/state/journal.jsonl         what you were shown: the history a resumed session redraws
 ~/.prima/snapshots/<folder>/                       the folder's snapshots for /undo and /diff (a bare git repository)
 ~/.prima/trash/sessions/                           sessions deleted from /resume
 ```
+
+The transcript is the model's context, so it changes when the model edits it or compaction summarizes it. The
+journal is the conversation as you saw it (your messages, replies, each command with how it was decided and its
+output, and notes for edits, compactions and subagent reports), and it only grows. A resumed session, `/export`,
+`/fork` and an editor's `session/load` show it, so what the model dropped from its context is still there for you.
+It is out of the model's reach. A rewind appends a marker rather than rewriting it. Sessions from before it get one
+from their transcript when first opened.
 
 ## What is and isn't covered
 

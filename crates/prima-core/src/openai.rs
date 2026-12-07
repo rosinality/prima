@@ -293,10 +293,10 @@ impl Dialect for ResponsesDialect {
                     };
                     out.push(if role == "user" { Shown::User(t) } else { Shown::Assistant(t) });
                 }
-                (Some("function_call"), _) => out.push(Shown::Call {
-                    id: it["call_id"].as_str().unwrap_or_default().into(),
-                    input: parse_arguments(it["arguments"].as_str().unwrap_or("")),
-                }),
+                (Some("function_call"), _) => out.push(Shown::call(
+                    it["call_id"].as_str().unwrap_or_default(),
+                    parse_arguments(it["arguments"].as_str().unwrap_or("")),
+                )),
                 _ => {}
             }
         }
@@ -382,6 +382,6 @@ mod tests {
         assert_eq!(d.open_calls(&items), vec!["c2"]);
         assert_eq!(items.last().unwrap()["role"], "developer");
         assert!(d.has_user_message(&items));
-        assert_eq!(d.display(&items)[1], Shown::Call { id: "c1".into(), input: json!({"command":"ls"}) });
+        assert_eq!(d.display(&items)[1], Shown::call("c1", json!({"command":"ls"})));
     }
 }

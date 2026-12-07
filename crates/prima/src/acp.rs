@@ -488,10 +488,19 @@ fn replay(out: &Out, session: &str, shown: &[Shown]) {
                 session,
                 json!({"sessionUpdate": "agent_message_chunk", "messageId": message_id, "content": {"type": "text", "text": t}}),
             ),
-            Shown::Call { id, input } => out.notify(
+            Shown::Call { id, input, ran, how, result } => {
+                let refused = (*ran == Some(false)).then(|| format!("Not run: {}", how.as_deref().unwrap_or_default()));
+                let ok = refused.is_none() && result.as_ref().is_none_or(|r| r.1);
+                let mut call = json!({"sessionUpdate": "tool_call", "toolCallId": id, "title": first_line(input["command"].as_str().unwrap_or_default()),
+                       "kind": "execute", "status": if ok { "completed" } else { "failed" }, "rawInput": input});
+                if let Some(text) = refused.or_else(|| result.as_ref().map(|r| r.0.clone())) {
+                    call["content"] = json!([{"type": "content", "content": {"type": "text", "text": text}}]);
+                }
+                out.notify(session, call)
+            }
+            Shown::Note(t) => out.notify(
                 session,
-                json!({"sessionUpdate": "tool_call", "toolCallId": id, "title": first_line(input["command"].as_str().unwrap_or_default()),
-                       "kind": "execute", "status": "completed", "rawInput": input}),
+                json!({"sessionUpdate": "agent_thought_chunk", "messageId": message_id, "content": {"type": "text", "text": format!("[prima] {t}\n")}}),
             ),
         }
     }

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use crate::api::{ApiError, Call, Model, ModelResponse, Request, Stop, StreamEvent, ToolResult, ToolSpec};
+use crate::api::{ApiError, Call, Model, ModelResponse, Request, Shown, Stop, StreamEvent, ToolResult, ToolSpec};
 use crate::bash;
 use crate::compaction;
 use crate::config::Config;
@@ -80,6 +80,7 @@ pub struct Agent<M: Model, R: Reviewer> {
     pub meter: Meter,
     /// The transcript, in the provider's own format.
     pub messages: Vec<Value>,
+    journal: crate::journal::Journal,
     saved_sha: String,
     edited_pending: bool,
     system: String,
@@ -150,6 +151,10 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
         // Listing an MCP server's tools starts a server the person set up and reads its tool list: no review.
         gate.allow.push(format!("{} mcp tools *", crate::mcp::own_command()));
         let ledger = Ledger::new(session.ledger_path());
+        let journal = crate::journal::Journal::new(&session.state_dir());
+        if !journal.exists() && !messages.is_empty() {
+            journal.append_all(&crate::journal::from_shown(&model.dialect().display(&messages)))?;
+        }
         let context_window = cfg.context_window.or_else(|| provider::context_window(&spec.model));
         let mut a = Self {
             meter: Meter::new(meta.totals),
@@ -164,6 +169,7 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
             gate,
             ledger,
             messages,
+            journal,
             saved_sha: String::new(),
             edited_pending: false,
             system,
@@ -193,6 +199,30 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
 
     fn emit(&self, e: Event) {
         (self.events)(e)
+    }
+
+    /// Add to what the person is shown again later. The journal only records: a failure to write it never stops
+    /// the session.
+    fn record(&self, e: crate::journal::Entry) {
+        let _ = self.journal.append(&e);
+    }
+
+    /// A notice that stays in the session's history.
+    fn notice_kept(&self, text: String) {
+        self.record(crate::journal::Entry::Note { text: text.clone() });
+        self.emit(Event::Notice(text));
+    }
+
+    fn decided(&self, id: String, ran: bool, how: String) {
+        self.record(crate::journal::Entry::Decision { id: id.clone(), ran, how: how.clone() });
+        self.emit(Event::ToolDecision { id, ran, how });
+    }
+
+    /// Results for calls left without one, recorded as interrupted.
+    fn record_interrupted(&self, results: &[ToolResult]) {
+        for r in results {
+            self.record(crate::journal::Entry::Result { id: r.id.clone(), output: r.output.clone(), ok: false });
+        }
     }
 
     pub fn mode(&self) -> crate::config::Mode {
@@ -314,8 +344,10 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
         self.gate.counters.paused
     }
 
+    /// The conversation as the person saw it, from the journal: what the model removed from its context or
+    /// compaction summarized is still there.
     pub fn shown(&self) -> Vec<crate::api::Shown> {
-        self.model.dialect().display(&self.messages)
+        self.journal.shown()
     }
 
     fn save(&mut self) -> Result<()> {
@@ -342,7 +374,7 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
                 let before = self.messages.len();
                 self.messages = m;
                 self.edited_pending = true;
-                self.emit(Event::Notice(format!("transcript edited: {before} -> {} messages", self.messages.len())));
+                self.notice_kept(format!("transcript edited: {before} -> {} messages", self.messages.len()));
                 true
             }
             Err(e) => {
@@ -485,12 +517,12 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
         self.edited_pending = true;
         self.last_ctx = None;
         self.save()?;
-        self.emit(Event::Notice(format!(
+        self.notice_kept(format!(
             "context compacted: ~{} → ~{} tokens ({k} earlier items summarized; original in {})",
             crate::meter::group(before),
             crate::meter::group(self.context_estimate()),
             archive.display()
-        )));
+        ));
         Ok(true)
     }
 
@@ -617,8 +649,10 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
                 let (text, ledger_text) = self.person_text(&q.text);
                 self.ledger.append(Entry::User { text: ledger_text })?;
                 self.push_user_text(&text);
+                self.record(crate::journal::Entry::User { text: q.text.clone() });
             } else {
                 self.ledger.append(Entry::Delegated { text: q.text.clone() })?;
+                self.record(crate::journal::Entry::User { text: q.text.clone() });
                 self.push_user_text(&format!("[from the agent that started you]\n{}", q.text));
             }
         }
@@ -668,6 +702,7 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
             .collect();
         if !open.is_empty() {
             dialect.push_results(&mut self.messages, &open, None);
+            self.record_interrupted(&open);
         }
         if !dialect.has_user_message(&self.messages) {
             let ctx = self.context_block();
@@ -687,6 +722,12 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
             }
         }
         self.push_user_text(text);
+        let journal_at = self.journal.len();
+        self.record(crate::journal::Entry::User { text: typed.to_string() });
+        let images = attached.iter().filter(|a| matches!(a, Attachment::Image { .. })).count();
+        if images > 0 {
+            self.record(crate::journal::Entry::Note { text: format!("{images} image(s) attached") });
+        }
         self.undo_steps = 0;
         self.redo.clear();
         if !self.delegated {
@@ -698,6 +739,7 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
                 full: typed.to_string(),
                 messages: before,
                 prefix,
+                journal: Some(journal_at),
             };
             let handle = self.snapshots.clone().ok().map(|s| tokio::task::spawn_blocking(move || s.take()));
             self.pending_snap = Some((handle, record));
@@ -799,6 +841,13 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
                 return Ok((Status::Error, "the model returned an empty reply".into()));
             }
             self.messages.extend(resp.items.iter().cloned());
+            for shown in self.model.dialect().display(&resp.items) {
+                match shown {
+                    Shown::Assistant(text) if !text.trim().is_empty() => self.record(crate::journal::Entry::Assistant { text }),
+                    Shown::Call { id, input, .. } => self.record(crate::journal::Entry::Call { id, input }),
+                    _ => {}
+                }
+            }
             self.last_ctx = Some((resp.usage.context() + resp.usage.output_tokens, self.messages.len()));
             if resp.calls.is_empty() {
                 if resp.stop == Stop::MaxTokens {
@@ -833,10 +882,13 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
             let mut results = Vec::new();
             for (k, call) in resp.calls.iter().enumerate() {
                 if cancel.is_cancelled() {
-                    results.push(ToolResult { id: call.id.clone(), output: "[interrupted by the person]".into(), is_error: true });
+                    let r = ToolResult { id: call.id.clone(), output: "[interrupted by the person]".into(), is_error: true };
+                    self.record_interrupted(std::slice::from_ref(&r));
+                    results.push(r);
                     continue;
                 }
                 let (output, ok) = self.tool(call, k, cancel).await;
+                self.record(crate::journal::Entry::Result { id: call.id.clone(), output: output.clone(), ok });
                 self.emit(Event::ToolEnd { id: call.id.clone(), result: output.clone(), ok });
                 results.push(ToolResult { id: call.id.clone(), output, is_error: !ok });
             }
@@ -904,7 +956,7 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
             };
             if let Some(reason) = refused {
                 let _ = self.ledger.append(Entry::Command { command: command.clone(), escalate, decision: "refused".into(), reason: Some(format!("pre_bash hook: {reason}")) });
-                self.emit(Event::ToolDecision { id, ran: false, how: format!("pre_bash hook: {reason}") });
+                self.decided(id, false, format!("pre_bash hook: {reason}"));
                 return (format!("Not run: the person's pre_bash hook refused it: {reason}. Find another way that stays within their rules."), false);
             }
         }
@@ -916,7 +968,7 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
         let _ = self.ledger.append(Entry::Command { command: command.clone(), escalate, decision: label, reason });
         match decision {
             Decision::Refuse { reason } => {
-                self.emit(Event::ToolDecision { id, ran: false, how: reason.clone() });
+                self.decided(id, false, reason.clone());
                 let paused = if self.gate.counters.paused && self.gate.mode == crate::config::Mode::Auto {
                     " Auto mode now asks the person before any further command outside the sandbox."
                 } else {
@@ -927,7 +979,7 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
             Decision::Run { profile, how } => {
                 // The files as they were before this message, before anything runs.
                 self.finish_snapshot().await;
-                self.emit(Event::ToolDecision { id, ran: true, how: how.clone() });
+                self.decided(id, true, how.clone());
                 let paths = Paths {
                     workdir: self.workdir.clone(),
                     context_dir: self.session.context_dir(),
@@ -1060,11 +1112,20 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
         self.redo.clear();
         self.notes.clear();
         crate::snapshot::truncate_records(&self.session.state_dir(), index)?;
+        match r.journal {
+            Some(to) => self.record(crate::journal::Entry::Rewind { to }),
+            // A message from before the journal: show the conversation as the transcript now has it.
+            None => {
+                let mut es = vec![crate::journal::Entry::Reset];
+                es.extend(crate::journal::from_shown(&self.model.dialect().display(&self.messages)));
+                let _ = self.journal.append_all(&es);
+            }
+        }
         self.ledger.append(Entry::User {
             text: format!("[the person rewound the conversation to before their message \"{}\"; everything they said from that message on is withdrawn]", r.text),
         })?;
         self.save()?;
-        self.emit(Event::Notice(format!("rewound to before \"{}\"{restored}", r.text)));
+        self.notice_kept(format!("rewound to before \"{}\"{restored}", r.text));
         Ok(r.full)
     }
 
@@ -1184,6 +1245,8 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
         }
         for r in &reports {
             self.push_user_text(r);
+            let first = r.lines().next().unwrap_or_default().trim_start_matches("[harness] ");
+            self.record(crate::journal::Entry::Note { text: first.trim_end_matches(" Its reply:").to_string() });
         }
         self.save()?;
         Ok(true)
@@ -1201,6 +1264,7 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
             .collect();
         if !open.is_empty() {
             dialect.push_results(&mut self.messages, &open, None);
+            self.record_interrupted(&open);
         }
         if !self.deliver_reports()? {
             return Ok((Status::Done, String::new()));
