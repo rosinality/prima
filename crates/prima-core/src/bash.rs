@@ -1,0 +1,297 @@
+//! Runs one bash command: combined output to a file the model can read later, the model's own timeout, the whole
+//! process group killed on timeout or interrupt.
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use tokio_util::sync::CancellationToken;
+
+use crate::config::SandboxConfig;
+use crate::sandbox::{self, Paths, Profile};
+
+#[derive(Debug, Clone)]
+pub struct Outcome {
+    /// The output as the model sees it (truncated in the middle if long).
+    pub shown: String,
+    pub exit_code: Option<i32>,
+    pub killed_after_s: Option<u64>,
+    pub cancelled: bool,
+    pub duration_s: f64,
+    pub output_file: PathBuf,
+}
+
+impl Outcome {
+    pub fn result_text(&self) -> String {
+        let tail = if let Some(t) = self.killed_after_s {
+            format!("[killed after {t}s timeout]")
+        } else if self.cancelled {
+            "[interrupted by the person]".to_string()
+        } else {
+            format!("[exit {}, {:.1}s]", self.exit_code.unwrap_or(-1), self.duration_s)
+        };
+        if self.shown.trim().is_empty() { tail } else { format!("{}\n{tail}", self.shown.trim_end_matches('\n')) }
+    }
+}
+
+/// Variables that carry credentials are kept from every command; a sandboxed one also loses the common
+/// secret-shaped names, since it has no network to use them on anyway.
+pub fn child_env(profile: Profile, also: &[String]) -> Vec<(String, String)> {
+    std::env::vars()
+        .filter(|(k, _)| {
+            let u = k.to_uppercase();
+            // `also`: names, or patterns with `*` (the person's shell_environment_policy).
+            let listed = also.iter().any(|a| a.eq_ignore_ascii_case(k) || (a.contains('*') && crate::gate::wildcard(&a.to_uppercase(), &u)));
+            if crate::provider::KEY_ENVS.contains(&u.as_str()) || listed || u.starts_with("PRIMA_") && u != "PRIMA_SESSION" {
+                return false;
+            }
+            if profile == Profile::Contained {
+                return !["KEY", "SECRET", "TOKEN", "PASSWORD"].iter().any(|p| u.contains(p));
+            }
+            true
+        })
+        .collect()
+}
+
+pub fn truncate_middle(text: &str, limit: usize, full: &Path) -> String {
+    if text.chars().count() <= limit {
+        return text.to_string();
+    }
+    let half = limit / 2;
+    let head: String = text.chars().take(half).collect();
+    let tail: String = text.chars().rev().take(half).collect::<Vec<_>>().into_iter().rev().collect();
+    let omitted = text.chars().count() - 2 * half;
+    format!("{head}\n…[{omitted} characters omitted; full output: {}]…\n{tail}", full.display())
+}
+
+pub struct Run<'a> {
+    /// More variables to keep from the command (a custom `api_key_env`).
+    pub secret_envs: &'a [String],
+    pub command: &'a str,
+    pub timeout_s: u64,
+    pub profile: Profile,
+    pub paths: &'a Paths,
+    pub sandbox: &'a SandboxConfig,
+    pub output_file: PathBuf,
+    pub max_chars: usize,
+    pub session_dir: &'a Path,
+    /// Answers the command's requests to prima itself (a subagent), on an inherited pair of pipes.
+    pub broker: Option<&'a dyn crate::broker::Broker>,
+}
+
+pub async fn run(r: Run<'_>, cancel: &CancellationToken) -> Result<Outcome> {
+    let argv = sandbox::argv(r.profile, r.paths, r.sandbox, r.command);
+    let out = std::fs::File::create(&r.output_file)?;
+    let err = out.try_clone()?;
+    let mut cmd = tokio::process::Command::new(&argv[0]);
+    cmd.args(&argv[1..])
+        .current_dir(&r.paths.workdir)
+        .env_clear()
+        .envs(child_env(r.profile, r.secret_envs))
+        .env("PRIMA_SESSION", r.session_dir)
+        .env("PRIMA_HOME", &r.paths.prima_home)
+        .envs((r.profile == Profile::Contained).then_some(("PRIMA_SANDBOXED", "1")))
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(out))
+        .stderr(Stdio::from(err))
+        .process_group(0)
+        .kill_on_drop(true);
+    // Descriptors the child needs at fixed numbers: bwrap's seccomp program at 10, the broker's pipes at 11 and 12.
+    let mut moves: Vec<(i32, i32)> = Vec::new();
+    #[cfg(target_os = "linux")]
+    let _filter = if argv.iter().any(|a| a == "--seccomp") {
+        let f = crate::sandbox::seccomp_file()?;
+        moves.push((std::os::fd::AsRawFd::as_raw_fd(&f), crate::sandbox::SECCOMP_FD));
+        Some(f)
+    } else {
+        None
+    };
+    let pipes = match r.broker {
+        Some(_) => Some(crate::broker::Pipes::new()?),
+        None => None,
+    };
+    if let Some(p) = &pipes {
+        use std::os::fd::AsRawFd;
+        moves.push((p.child_requests.as_raw_fd(), crate::broker::REQUEST_FD));
+        moves.push((p.child_replies.as_raw_fd(), crate::broker::REPLY_FD));
+        cmd.env("PRIMA_BROKER", "1");
+    }
+    if !moves.is_empty() {
+        // SAFETY: only fcntl, dup2 and close, which are async-signal-safe. Every source is first copied above 100,
+        // so putting one at its number cannot overwrite another source that happens to sit there.
+        unsafe {
+            cmd.pre_exec(move || {
+                let mut high = Vec::with_capacity(moves.len());
+                for (src, _) in &moves {
+                    let h = libc::fcntl(*src, libc::F_DUPFD, 100);
+                    if h < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    high.push(h);
+                }
+                for (h, (_, target)) in high.iter().zip(&moves) {
+                    if libc::dup2(*h, *target) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    libc::close(*h);
+                }
+                Ok(())
+            });
+        }
+    }
+    let start = Instant::now();
+    let mut child = cmd.spawn()?;
+    let pid = child.id();
+    // The child has its copies; with ours closed, the request pipe ends when the command's processes are gone.
+    let host_ends = pipes.map(|p| (p.host_requests, p.host_replies));
+    let kill_group = || {
+        if let Some(pid) = pid {
+            // SAFETY: killpg with a pid we spawned as its own group leader.
+            unsafe { libc::killpg(pid as i32, libc::SIGKILL) };
+        }
+    };
+    // The broker is served while the command runs, and dropped (with a subagent it started) when it ends.
+    let serve = async {
+        match (r.broker, host_ends) {
+            (Some(b), Some((rq, rp))) => crate::broker::serve(b, rq, rp).await,
+            _ => std::future::pending().await,
+        }
+    };
+    tokio::pin!(serve);
+    let deadline = tokio::time::sleep(Duration::from_secs(r.timeout_s));
+    tokio::pin!(deadline);
+    let mut serving = true;
+    let (exit_code, killed, cancelled) = loop {
+        tokio::select! {
+            status = child.wait() => break (status?.code(), false, false),
+            _ = &mut deadline => { kill_group(); let _ = child.wait().await; break (None, true, false) }
+            _ = cancel.cancelled() => { kill_group(); let _ = child.wait().await; break (None, false, true) }
+            _ = &mut serve, if serving => serving = false,
+        }
+    };
+    let bytes = std::fs::read(&r.output_file).unwrap_or_default();
+    let text = String::from_utf8_lossy(&bytes);
+    Ok(Outcome {
+        shown: truncate_middle(&text, r.max_chars, &r.output_file),
+        exit_code,
+        killed_after_s: killed.then_some(r.timeout_s),
+        cancelled,
+        duration_s: start.elapsed().as_secs_f64(),
+        output_file: r.output_file,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn paths(d: &Path) -> Paths {
+        Paths {
+            workdir: d.to_path_buf(),
+            context_dir: d.join("ctx"),
+            state_dir: d.join("state"),
+            prima_home: d.join("home"),
+        }
+    }
+
+    async fn go(cmd: &str, timeout_s: u64) -> Outcome {
+        let d = tempfile::tempdir().unwrap();
+        let p = paths(d.path());
+        let sb = SandboxConfig::default();
+        let r = Run {
+            command: cmd,
+            timeout_s,
+            profile: Profile::None,
+            paths: &p,
+            sandbox: &sb,
+            output_file: d.path().join("out.txt"),
+            max_chars: 100,
+            session_dir: d.path(),
+            secret_envs: &[],
+            broker: None,
+        };
+        run(r, &CancellationToken::new()).await.unwrap()
+    }
+
+    struct Echo;
+    #[async_trait::async_trait]
+    impl crate::broker::Broker for Echo {
+        async fn handle(&self, request: serde_json::Value) -> serde_json::Value {
+            serde_json::json!({"status": "done", "reply": format!("heard {}", request["say"])})
+        }
+    }
+
+    /// The channel works through the real sandbox: fds 11 and 12 survive sandbox-exec, or bwrap with its seccomp
+    /// program at fd 10, and `bash -lc`.
+    #[tokio::test]
+    async fn the_broker_channel_reaches_through_the_sandbox() {
+        if !crate::sandbox::available() {
+            return eprintln!("no sandbox on this system; skipped");
+        }
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/bash-tests");
+        std::fs::create_dir_all(&base).unwrap();
+        let d = tempfile::tempdir_in(&base).unwrap();
+        let p = paths(&d.path().canonicalize().unwrap());
+        for dir in [&p.workdir, &p.context_dir, &p.state_dir, &p.prima_home] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let sb = SandboxConfig::default();
+        let cmd = r#"echo '{"say": "hi"}' >&11; head -n1 <&12; echo '{"say": 2}' >&11; head -n1 <&12"#;
+        for profile in [Profile::Contained, Profile::Escalated] {
+            let r = Run {
+                command: cmd,
+                timeout_s: 20,
+                profile,
+                paths: &p,
+                sandbox: &sb,
+                output_file: d.path().join("out.txt"),
+                max_chars: 10_000,
+                session_dir: d.path(),
+                secret_envs: &[],
+                broker: Some(&Echo),
+            };
+            let o = run(r, &CancellationToken::new()).await.unwrap();
+            assert_eq!(o.exit_code, Some(0), "{profile:?}: {}", o.shown);
+            assert!(o.shown.contains(r#"heard \"hi\""#) && o.shown.contains("heard 2"), "{profile:?}: {}", o.shown);
+        }
+    }
+
+    #[tokio::test]
+    async fn exit_code_and_output() {
+        let o = go("echo hello; echo err >&2; exit 3", 10).await;
+        assert_eq!(o.exit_code, Some(3));
+        assert!(o.result_text().contains("hello\nerr"), "{}", o.result_text());
+        assert!(o.result_text().ends_with("s]"));
+    }
+
+    #[tokio::test]
+    async fn timeout_kills_the_group() {
+        let o = go("sleep 30 & sleep 30; echo never", 1).await;
+        assert_eq!(o.killed_after_s, Some(1));
+        assert!(o.duration_s < 5.0);
+        assert!(!o.shown.contains("never"));
+    }
+
+    #[tokio::test]
+    async fn long_output_is_truncated_in_the_middle() {
+        let o = go("seq 1 1000", 10).await;
+        assert!(o.shown.contains("characters omitted"));
+        assert!(o.shown.starts_with("1\n2\n"));
+        assert!(o.shown.trim_end().ends_with("1000"));
+    }
+
+    #[test]
+    fn key_is_never_passed_on() {
+        // SAFETY: test-only, single-threaded use of the environment.
+        unsafe { std::env::set_var("ANTHROPIC_API_KEY", "sk-test") };
+        unsafe { std::env::set_var("GH_TOKEN", "t") };
+        let esc = child_env(Profile::Escalated, &[]);
+        assert!(!esc.iter().any(|(k, _)| k == "ANTHROPIC_API_KEY"));
+        assert!(esc.iter().any(|(k, _)| k == "GH_TOKEN"));
+        assert!(!child_env(Profile::Contained, &[]).iter().any(|(k, _)| k == "GH_TOKEN"));
+        unsafe { std::env::set_var("MY_GATEWAY_CRED", "g") };
+        assert!(!child_env(Profile::Escalated, &["MY_GATEWAY_CRED".into()]).iter().any(|(k, _)| k == "MY_GATEWAY_CRED"));
+        assert!(!child_env(Profile::Escalated, &["my_*".into()]).iter().any(|(k, _)| k == "MY_GATEWAY_CRED"), "patterns too");
+    }
+}

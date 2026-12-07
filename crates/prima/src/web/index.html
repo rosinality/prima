@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src data: blob:; base-uri 'none'; form-action 'none'">
+<title>prima</title>
+<style>
+:root { --bg:#ffffff; --fg:#1d1d1f; --dim:#6e6e73; --line:#e3e3e6; --band:#f2f2f4; --accent:#2f6fde; --ok:#1f8a4c; --bad:#c23b3b; --warn:#b07400; --code:#f6f6f8; }
+@media (prefers-color-scheme: dark) { :root { --bg:#161618; --fg:#e8e8ea; --dim:#9a9aa0; --line:#2c2c30; --band:#222226; --accent:#6ea0ff; --ok:#4cc27e; --bad:#ff6b6b; --warn:#e0a83a; --code:#1e1e22; } }
+* { box-sizing: border-box; }
+body { margin:0; font:15px/1.5 system-ui,-apple-system,sans-serif; color:var(--fg); background:var(--bg); display:flex; height:100vh; }
+aside { width:260px; border-right:1px solid var(--line); display:flex; flex-direction:column; min-width:0; }
+aside header { padding:12px; display:flex; gap:8px; }
+aside ul { list-style:none; margin:0; padding:0 6px; overflow:auto; flex:1; }
+aside li { padding:7px 8px; border-radius:6px; cursor:pointer; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+aside li:hover { background:var(--band); }
+aside li.on { background:var(--band); font-weight:600; }
+aside li small { display:block; color:var(--dim); font-weight:400; font-size:12px; overflow:hidden; text-overflow:ellipsis; }
+main { flex:1; display:flex; flex-direction:column; min-width:0; }
+#bar { padding:8px 16px; border-bottom:1px solid var(--line); display:flex; gap:10px; align-items:center; color:var(--dim); font-size:13px; }
+#bar .grow { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+#log { flex:1; overflow:auto; padding:16px 20px 24px; }
+.msg { max-width:860px; margin:0 auto 12px; white-space:pre-wrap; overflow-wrap:anywhere; }
+.user { background:var(--band); padding:8px 12px; border-radius:8px; }
+.thought { color:var(--dim); font-size:13px; }
+pre { background:var(--code); padding:8px 10px; border-radius:6px; overflow:auto; font:13px/1.4 ui-monospace,Menlo,monospace; white-space:pre-wrap; margin:6px 0; }
+details.tool { max-width:860px; margin:0 auto 10px; border:1px solid var(--line); border-radius:8px; padding:6px 10px; }
+details.tool summary { cursor:pointer; font:13px ui-monospace,Menlo,monospace; display:flex; gap:8px; align-items:center; }
+.badge { font:11px system-ui; padding:1px 7px; border-radius:10px; border:1px solid currentColor; }
+.completed { color:var(--ok); } .failed { color:var(--bad); } .pending, .in_progress { color:var(--warn); }
+form { border-top:1px solid var(--line); padding:10px 16px; display:flex; gap:8px; align-items:flex-end; }
+textarea { flex:1; resize:none; font:inherit; padding:8px 10px; border-radius:8px; border:1px solid var(--line); background:var(--bg); color:var(--fg); min-height:42px; max-height:40vh; }
+button, select, input { font:inherit; padding:6px 12px; border-radius:7px; border:1px solid var(--line); background:var(--band); color:var(--fg); cursor:pointer; }
+button.primary { background:var(--accent); color:#fff; border-color:var(--accent); }
+#attach { color:var(--dim); font-size:12px; max-width:860px; margin:0 auto; padding:0 16px; }
+dialog { border:1px solid var(--line); border-radius:10px; background:var(--bg); color:var(--fg); max-width:640px; width:90vw; }
+dialog::backdrop { background:rgba(0,0,0,.35); }
+.err { color:var(--bad); }
+@media (max-width: 700px) { aside { display:none; } }
+</style>
+</head>
+<body>
+<aside>
+  <header><button id="new" class="primary" title="A new session in the folder below">New session</button></header>
+  <div style="padding:0 12px 8px"><input id="cwd" style="width:100%;font-size:12px" title="The folder a new session works in"></div>
+  <ul id="sessions"></ul>
+</aside>
+<main>
+  <div id="bar"><span class="grow" id="title">prima</span>
+    <select id="mode" title="How commands outside the sandbox are approved"></select>
+    <span id="state"></span></div>
+  <div id="log"></div>
+  <div id="attach"></div>
+  <form id="f">
+    <textarea id="input" rows="1" placeholder="Message prima (Enter sends, Shift-Enter new line; paste or drop images)"></textarea>
+    <button id="send" class="primary" type="submit">Send</button>
+    <button id="stop" type="button" hidden>Stop</button>
+  </form>
+</main>
+<dialog id="ask"><h3 style="margin-top:0">Run outside the sandbox?</h3><p id="why"></p><pre id="cmd"></pre>
+  <div id="opts" style="display:flex;gap:8px;justify-content:flex-end"></div></dialog>
+<script>
+"use strict";
+const TOKEN = "__PRIMA_TOKEN__";
+const CWD = __PRIMA_CWD__;
+const $ = (id) => document.getElementById(id);
+let nextId = 1, session = null, busy = false, images = [];
+const waiting = new Map();
+const tools = new Map();
+let current = null; // the element the next message chunk goes into, and its kind
+
+function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; }
+function post(msg) {
+  return fetch("/rpc", { method: "POST", headers: { "content-type": "application/json", "x-prima-token": TOKEN }, body: JSON.stringify(msg) });
+}
+function rpc(method, params) {
+  const id = nextId++;
+  return new Promise((resolve, reject) => { waiting.set(id, { resolve, reject }); post({ jsonrpc: "2.0", id, method, params }); });
+}
+function scrollDown() { const l = $("log"); if (l.scrollHeight - l.scrollTop - l.clientHeight < 200) l.scrollTop = l.scrollHeight; }
+
+// Text with ``` fences as code blocks; everything as text, never as HTML.
+function render(target, text) {
+  target.textContent = "";
+  text.split("```").forEach((part, i) => {
+    if (i % 2 === 1) { const nl = part.indexOf("\n"); target.appendChild(el("pre", "", nl >= 0 ? part.slice(nl + 1) : part)); }
+    else if (part) target.appendChild(document.createTextNode(part));
+  });
+}
+function chunk(kind, text) {
+  if (!current || current.kind !== kind) {
+    const cls = kind === "agent_message_chunk" ? "msg" : kind === "user_message_chunk" ? "msg user" : "msg thought";
+    current = { kind, el: el("div", cls), text: "" };
+    $("log").appendChild(current.el);
+  }
+  current.text += text;
+  render(current.el, current.text);
+  scrollDown();
+}
+function tool(u) {
+  let t = tools.get(u.toolCallId);
+  if (!t) {
+    const d = el("details", "tool"), s = el("summary"), badge = el("span", "badge"), title = el("span", "", "");
+    s.append(badge, title); d.append(s, el("pre", "", "")); $("log").appendChild(d);
+    t = { d, badge, title, out: d.querySelector("pre") }; tools.set(u.toolCallId, t); current = null;
+  }
+  if (u.title) t.title.textContent = "$ " + u.title;
+  if (u.status) { t.badge.textContent = u.status.replace("_", " "); t.badge.className = "badge " + u.status; }
+  if (u.content) t.out.textContent = u.content.map((c) => (c.content && c.content.text) || "").join("\n");
+  scrollDown();
+}
+function update(p) {
+  if (!session || p.sessionId !== session) return;
+  const u = p.update;
+  switch (u.sessionUpdate) {
+    case "agent_message_chunk": case "agent_thought_chunk": case "user_message_chunk":
+      if (u.content && u.content.type === "text") chunk(u.sessionUpdate, u.content.text); break;
+    case "tool_call": case "tool_call_update": tool(u); break;
+    case "current_mode_update": $("mode").value = u.currentModeId; break;
+  }
+}
+function permission(msg) {
+  const p = msg.params, d = $("ask");
+  $("why").textContent = (p.toolCall.rawInput && p.toolCall.rawInput.why) || "";
+  $("cmd").textContent = (p.toolCall.rawInput && p.toolCall.rawInput.command) || p.toolCall.title || "";
+  const opts = $("opts"); opts.textContent = "";
+  let answered = false;
+  const answer = (outcome) => { if (answered) return; answered = true; d.close(); post({ jsonrpc: "2.0", id: msg.id, result: { outcome } }); };
+  for (const o of p.options) {
+    const b = el("button", o.kind.startsWith("allow") ? "primary" : "", o.name);
+    b.onclick = () => answer({ outcome: "selected", optionId: o.optionId });
+    opts.appendChild(b);
+  }
+  // Closed any other way (Esc): a refusal.
+  d.onclose = () => answer({ outcome: "cancelled" });
+  d.showModal();
+}
+const events = new EventSource("/events?t=" + TOKEN);
+events.onmessage = (e) => {
+  const msg = JSON.parse(e.data);
+  if (msg.method === "session/update") return update(msg.params);
+  if (msg.method === "session/request_permission") return permission(msg);
+  const w = waiting.get(msg.id);
+  if (w) { waiting.delete(msg.id); msg.error ? w.reject(msg.error) : w.resolve(msg.result); }
+};
+events.onopen = start;
+
+function setBusy(b) { busy = b; $("send").hidden = b; $("stop").hidden = !b; $("state").textContent = b ? "working…" : ""; }
+function showError(e) { const d = el("div", "msg err", String((e && e.message) || e)); $("log").appendChild(d); scrollDown(); }
+function modes(m) {
+  const s = $("mode"); s.textContent = "";
+  for (const x of m.availableModes) { const o = el("option", "", x.name); o.value = x.id; o.title = x.description || ""; s.appendChild(o); }
+  s.value = m.currentModeId;
+}
+async function listSessions() {
+  const r = await rpc("_prima/sessions", {});
+  const ul = $("sessions"); ul.textContent = "";
+  for (const s of r.sessions) {
+    const li = el("li", s.sessionId === session ? "on" : "", s.title);
+    li.appendChild(el("small", "", s.cwd));
+    li.onclick = () => open(s.sessionId, s.cwd);
+    ul.appendChild(li);
+  }
+}
+function reset(title) { $("log").textContent = ""; tools.clear(); current = null; $("title").textContent = title; }
+async function open(id, cwd) {
+  if (busy) return;
+  session = id; reset(id + "  ·  " + cwd);
+  try { const r = await rpc("session/load", { sessionId: id, cwd, mcpServers: [] }); modes(r.modes); } catch (e) { showError(e); }
+  current = null; listSessions();
+}
+async function fresh() {
+  if (busy) return;
+  try {
+    const cwd = $("cwd").value.trim() || CWD;
+    const r = await rpc("session/new", { cwd, mcpServers: [] });
+    session = r.sessionId; reset(session + "  ·  " + cwd); modes(r.modes);
+  } catch (e) { showError(e); }
+}
+async function start() {
+  if (start.done) return; start.done = true;
+  $("cwd").value = CWD;
+  await rpc("initialize", { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: "prima-web", version: "1" } });
+  await listSessions();
+  $("title").textContent = "Pick a session, or write to start one in " + CWD;
+}
+async function send() {
+  const text = $("input").value.trim();
+  if (!text || busy) return;
+  // A session starts with its first message, not with the page.
+  if (!session) { await fresh(); if (!session) return; }
+  const prompt = [{ type: "text", text }].concat(images.map((i) => ({ type: "image", mimeType: i.type, data: i.data })));
+  $("input").value = ""; images = []; $("attach").textContent = ""; current = null;
+  chunk("user_message_chunk", text); current = null;
+  setBusy(true);
+  try { const r = await rpc("session/prompt", { sessionId: session, prompt }); if (r.stopReason !== "end_turn") chunk("agent_thought_chunk", "[" + r.stopReason + "]"); }
+  catch (e) { showError(e); }
+  finally { setBusy(false); current = null; listSessions(); }
+}
+function addImage(file) {
+  if (!file.type.startsWith("image/")) return;
+  const r = new FileReader();
+  r.onload = () => { images.push({ type: file.type, data: String(r.result).split(",")[1] }); $("attach").textContent = images.length + " image(s) attached"; };
+  r.readAsDataURL(file);
+}
+$("f").onsubmit = (e) => { e.preventDefault(); send(); };
+$("input").onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); } };
+$("input").oninput = () => { const t = $("input"); t.style.height = "auto"; t.style.height = t.scrollHeight + "px"; };
+$("input").onpaste = (e) => { for (const it of e.clipboardData.items) if (it.kind === "file") addImage(it.getAsFile()); };
+document.ondragover = (e) => e.preventDefault();
+document.ondrop = (e) => { e.preventDefault(); for (const f of e.dataTransfer.files) addImage(f); };
+$("stop").onclick = () => post({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: session } });
+$("new").onclick = fresh;
+$("mode").onchange = () => rpc("session/set_mode", { sessionId: session, modeId: $("mode").value }).catch(showError);
+</script>
+</body>
+</html>

