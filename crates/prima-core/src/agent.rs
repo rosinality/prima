@@ -1155,6 +1155,7 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
                 self.events.clone(),
                 self.approver.clone(),
                 self.parent_state(),
+                Some(self.cfg.subagents.sleep_after_s).filter(|s| *s > 0).map(std::time::Duration::from_secs),
             ));
         }
         let m = self.manager.clone()?;

@@ -302,8 +302,14 @@ the last of those ends; they end with prima at the latest. The first
 message leads with `prima agent start` for background and parallel work and keeps `prima -p` for a quick task
 whose answer the command needs; a `prima -p` that outlives its command comes with a note saying so.
 
+A subagent that has waited (idle or paused) for ten minutes falls asleep: its process ends and its conversation
+stays in its session. A message (`prima agent send`, `/agent ID …`) wakes it in a new process that loads that
+conversation, so the model carries on as before; subagents from an earlier run of the session come back asleep the
+same way. `[subagents] sleep_after_s` sets the wait (0: never). At most 16 are awake at once; when a new one needs
+room, the one that has waited longest falls asleep early.
+
 In the terminal, the session's subagents show under the input, one line each: what it is doing, its state and
-what it has spent. `/agents` lists them (Enter writes to one, Ctrl-P pauses or resumes, Ctrl-K stops), and
+what it has spent; asleep ones leave the panel. `/agents` lists them all (Enter writes to one, Ctrl-P pauses or resumes, Ctrl-K stops), and
 `/agent a1 MESSAGE` gives one more to do as your words (`/agent a1 pause|resume|stop`). While one works, `/undo`,
 `/rewind`, `/new`, `/fork` and `/resume` wait: they would change the folder under it, or end it. A subagent's
 session is kept: after prima restarts, sending it a message wakes it again.
@@ -317,7 +323,7 @@ sandbox and gate, in this session's mode and with its rules, and:
 - when a command of its needs a person (ask mode, or auto mode paused), you are asked, with the subagent named;
   with nobody to ask (a headless run), it is refused;
 - a pause, or a switch to ask mode, reaches a working subagent before its next command;
-- at most two levels deep, at most 16 kept per session; each may spend at most half of what is left of
+- at most two levels deep, at most 16 awake at once per session; each may spend at most half of what is left of
   `max_cost_usd` after what the working ones may still spend (so the next has room too), and what it spends is
   added to this session's meter;
 - a deny rule for subagents (`prima -p *`, `prima agent *`) holds for every form.

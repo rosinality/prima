@@ -943,7 +943,13 @@ fn the_web_page_speaks_acp_behind_its_token() {
 /// A stand-in model for background subagents: the parent runs *parent_cmds* one per turn step, then replies; a
 /// subagent (its first message holds "JOB:") runs what its latest instruction names.
 fn background_api(parent_cmds: Vec<String>) -> (u16, Arc<Mutex<Vec<Recorded>>>) {
+    background_api_hooked(parent_cmds, |_| {})
+}
+
+/// The same, with *hook* seeing each request before it is answered.
+fn background_api_hooked(parent_cmds: Vec<String>, hook: impl Fn(&Value) + Send + 'static) -> (u16, Arc<Mutex<Vec<Recorded>>>) {
     serve(move |body, _| {
+        hook(body);
         let msgs = body["messages"].as_array().unwrap();
         let first = msgs[0].to_string();
         let last = msgs.last().unwrap().to_string();
@@ -998,6 +1004,57 @@ fn a_background_subagent_reports_and_takes_more_instructions() {
     assert!(!child.contains("\"kind\":\"user\",\"text\":\"now more\""), "an instruction from the agent is not the person's");
     let parent_ledger = l.iter().find(|x| x.contains("use a background subagent") && !x.contains("\"delegated\"")).unwrap();
     assert!(!parent_ledger.contains("job done"), "a report is never the person's words");
+}
+
+/// An idle subagent falls asleep (its process ends), and a message wakes it in a new process that loads its
+/// conversation.
+#[test]
+fn an_idle_subagent_falls_asleep_and_wakes_with_its_conversation() {
+    if !prima_core::sandbox::available() {
+        return eprintln!("no sandbox on this system; skipped");
+    }
+    let exe = std::path::Path::new(env!("CARGO_BIN_EXE_prima")).canonicalize().unwrap().display().to_string();
+    let cmds = vec![
+        format!("{exe} agent start 'JOB: count things'"),
+        format!("{exe} agent wait a1; sleep 3; {exe} agent list"),
+        format!("{exe} agent send a1 'now more'; {exe} agent wait a1; {exe} agent list"),
+    ];
+    // While it is asleep (when the parent has listed it so, before the next command), it has no process.
+    let pid: Arc<Mutex<Option<u32>>> = Default::default();
+    let asleep_children: Arc<Mutex<Option<String>>> = Default::default();
+    let (p2, a2) = (pid.clone(), asleep_children.clone());
+    let (port, seen) = background_api_hooked(cmds, move |body| {
+        let all = body["messages"].to_string();
+        if all.contains("a1 - [asleep]") && !all.contains("now more") && a2.lock().unwrap().is_none() {
+            let parent = p2.lock().unwrap().unwrap().to_string();
+            let ps = Command::new("pgrep").args(["-P", &parent, "-f", "acp"]).output().unwrap();
+            *a2.lock().unwrap() = Some(String::from_utf8_lossy(&ps.stdout).trim().to_string());
+        }
+    });
+    let (_root, home, work) = setup(port);
+    let cfg = home.join("config.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(&cfg, format!("{text}\n[subagents]\nsleep_after_s = 1\n")).unwrap();
+    let run = Command::new(env!("CARGO_BIN_EXE_prima"))
+        .args(["-p", "use a background subagent"])
+        .current_dir(&work)
+        .env("PRIMA_HOME", &home)
+        .env("ANTHROPIC_API_KEY", "sk-test-key")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    *pid.lock().unwrap() = Some(run.id());
+    let out = run.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(asleep_children.lock().unwrap().as_deref(), Some(""), "no `prima acp` process while it sleeps");
+    let seen = seen.lock().unwrap();
+    let parent = seen.iter().rev().find(|r| !r.body["messages"][0].to_string().contains("JOB:")).unwrap().body["messages"].to_string();
+    assert!(parent.contains("a1 - [asleep]"), "{parent}");
+    assert!(parent.contains("did more") && parent.contains("a1 - [idle]"), "{parent}");
+    // Woken with what it had said before.
+    let woke = seen.iter().find(|r| r.body["messages"].to_string().contains("now more")).unwrap().body["messages"].to_string();
+    assert!(woke.contains("JOB: count things") && woke.contains("job done"), "{woke}");
 }
 
 #[test]

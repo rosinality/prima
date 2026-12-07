@@ -172,8 +172,10 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     let input_chars: Vec<char> = app.input.chars().collect();
     let ranges = breaks(&app.input, text_width);
     let input_rows = ranges.len().clamp(1, 8);
-    // The subagents, below the input: one row each, at most four (and a count of the rest).
-    let shown_agents = app.subagents.len().min(4) + usize::from(app.subagents.len() > 4);
+    // The subagents, below the input: one row each for those awake, at most four (and a count of the rest).
+    // Asleep and stopped ones leave the panel; /agents lists them, and a message wakes them.
+    let awake: Vec<&prima_core::subagents::Info> = app.subagents.iter().filter(|a| a.state != "asleep" && a.state != "stopped").collect();
+    let shown_agents = if awake.is_empty() { 0 } else { awake.len().min(4) + usize::from(app.subagents.len() > awake.len().min(4)) };
     let [body, input, agents, status] = Layout::vertical([
         Constraint::Min(3),
         Constraint::Length(input_rows as u16 + 2),
@@ -182,8 +184,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     ])
     .areas(area);
     if shown_agents > 0 {
-        let mut rows: Vec<Line> = app
-            .subagents
+        let mut rows: Vec<Line> = awake
             .iter()
             .take(4)
             .map(|a| {
@@ -191,6 +192,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                     "working" | "starting" => (SPIN[app.spinner % 4], Color::Cyan),
                     "paused" => ("‖", Color::Yellow),
                     "idle" => ("✓", Color::Green),
+                    "asleep" => ("z", Color::DarkGray),
                     s if s.starts_with("failed") => ("✗", Color::Red),
                     _ => ("·", Color::DarkGray),
                 };
@@ -203,8 +205,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                 ])
             })
             .collect();
-        if app.subagents.len() > 4 {
-            rows.push(Line::styled(format!("   … {} more (/agents)", app.subagents.len() - 4), Style::default().fg(Color::DarkGray)));
+        let rest = app.subagents.len() - awake.len().min(4);
+        if rest > 0 {
+            rows.push(Line::styled(format!("   … {rest} more (/agents)"), Style::default().fg(Color::DarkGray)));
         }
         f.render_widget(Paragraph::new(rows), agents);
     }
@@ -647,6 +650,19 @@ mod tests {
         let below = rules[1] + 1;
         assert!(row(below).contains("a1 reviewer") && row(below).contains("working · $0.12 · $ git diff"), "{:?}", row(below));
         assert!(row(below + 4).contains("… 2 more (/agents)"), "{:?}", row(below + 4));
+        // Asleep ones leave the panel and are only counted; all asleep, the panel goes.
+        app.subagents = vec![info("a1", "asleep"), info("a2", "working"), info("a3", "asleep")];
+        t.draw(|f| draw(f, &mut app)).unwrap();
+        let buf = t.backend().buffer().clone();
+        let row = |y: u16| (0..100).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>();
+        let rules: Vec<u16> = (0..16).filter(|&y| row(y).starts_with("────")).collect();
+        assert!(row(rules[1] + 1).contains("a2 reviewer"), "{:?}", row(rules[1] + 1));
+        assert!(row(rules[1] + 2).contains("… 2 more (/agents)"), "{:?}", row(rules[1] + 2));
+        app.subagents = vec![info("a1", "asleep")];
+        t.draw(|f| draw(f, &mut app)).unwrap();
+        let buf = t.backend().buffer().clone();
+        let row = |y: u16| (0..100).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>();
+        assert!(row(15).contains("auto") && row(14).starts_with("────"));
         // None: nothing drawn, the status line right under the input.
         app.subagents.clear();
         t.draw(|f| draw(f, &mut app)).unwrap();

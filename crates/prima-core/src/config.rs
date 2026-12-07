@@ -120,11 +120,14 @@ pub struct SubagentsConfig {
     /// When a subagent reports while the session is idle, start a turn with its report (in the terminal). Off,
     /// reports wait for your next message.
     pub wake: bool,
+    /// Seconds an idle or paused subagent keeps its process before it falls asleep (its conversation stays, and a
+    /// message wakes it); 0 keeps it awake until the session ends.
+    pub sleep_after_s: u64,
 }
 
 impl Default for SubagentsConfig {
     fn default() -> Self {
-        Self { wake: true }
+        Self { wake: true, sleep_after_s: 600 }
     }
 }
 

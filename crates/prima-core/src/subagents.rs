@@ -9,12 +9,17 @@
 //! parent agent's, never the person's. Only this process may mark an instruction as the person's (one typed in the
 //! interface); anything arriving from a command is the agent's. A report is model output, never the person's words.
 //! Limits that tighten later (a pause, a switch to ask mode) reach a working subagent before its next command.
+//!
+//! A subagent that has not worked for a while (`[subagents] sleep_after_s`) falls asleep: its process ends, and
+//! its conversation stays in its session. A message wakes it, in a new process that loads the session, so to the
+//! model nothing has changed. Only awake ones count against [`MAX_AWAKE`]; when a new one needs room, the one
+//! idle longest falls asleep early.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -25,8 +30,11 @@ use crate::config::Mode;
 use crate::gate::{Approver, Counters};
 use crate::ledger::{Entry, Ledger};
 
-/// Most subagents one session keeps at once (running or not).
-pub const MAX_CHILDREN: usize = 16;
+/// Most subagent processes one session keeps at once (working, or awake and waiting for more).
+pub const MAX_AWAKE: usize = 16;
+
+/// Which connection is which, so the end of an old process cannot be taken for the end of its successor's.
+static CONN_SERIAL: AtomicU64 = AtomicU64::new(0);
 
 /// What the session is now, for the limits its subagents get.
 #[derive(Debug, Clone, PartialEq)]
@@ -75,6 +83,7 @@ pub struct Info {
 }
 
 struct Conn {
+    serial: u64,
     tx: mpsc::UnboundedSender<String>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
     next: AtomicU64,
@@ -120,6 +129,39 @@ struct Child {
     reply: Mutex<String>,
     pausing: Mutex<bool>,
     conn: tokio::sync::Mutex<Option<Arc<Conn>>>,
+    /// No process: it was put to sleep, stopped, failed, or is from an earlier run. Its session is on disk.
+    asleep: AtomicBool,
+    /// Turns begun, so that a sleep timer set when one turn ended knows whether another has begun since.
+    turns: AtomicU64,
+    /// When its last turn ended (or it was made), for choosing which one sleeps first.
+    since: Mutex<Instant>,
+}
+
+impl Child {
+    #[allow(clippy::too_many_arguments)]
+    fn new(id: String, agent: Option<crate::skills::AgentDef>, task: String, cwd: PathBuf, cap: Option<f64>, session: Option<String>, state: State, activity: &str, asleep: bool) -> Self {
+        Self {
+            id,
+            agent,
+            task,
+            cwd,
+            cap,
+            session: Mutex::new(session),
+            state: Mutex::new(state),
+            activity: Mutex::new(activity.into()),
+            cost: Mutex::new(0.0),
+            reply: Mutex::new(String::new()),
+            pausing: Mutex::new(false),
+            conn: Default::default(),
+            asleep: AtomicBool::new(asleep),
+            turns: AtomicU64::new(0),
+            since: Mutex::new(Instant::now()),
+        }
+    }
+
+    fn waiting(&self) -> bool {
+        matches!(*self.state.lock().unwrap(), State::Idle | State::Paused)
+    }
 }
 
 /// A record in the session's state, so a subagent can be woken after prima restarts.
@@ -156,6 +198,8 @@ pub struct Manager {
     unbilled: Mutex<(f64, u32)>,
     /// Subagents a `prima -p` started during the current command.
     started_by_print: Mutex<Vec<String>>,
+    /// How long an idle or paused subagent keeps its process; `None`: until the session ends.
+    sleep_after: Option<Duration>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -174,6 +218,7 @@ impl Manager {
         events: EventFn,
         approver: Arc<dyn Approver>,
         parent: ParentState,
+        sleep_after: Option<Duration>,
     ) -> Arc<Self> {
         let m = Arc::new(Self {
             exe,
@@ -195,25 +240,15 @@ impl Manager {
             changed: Notify::new(),
             unbilled: Default::default(),
             started_by_print: Default::default(),
+            sleep_after,
         });
         // Subagents of an earlier run of this session, to be woken by id.
         for r in m.records() {
             let n: u32 = r.id.trim_start_matches('a').parse().unwrap_or(0);
             *m.next.lock().unwrap() = (*m.next.lock().unwrap()).max(n);
-            m.children.lock().unwrap().push(Arc::new(Child {
-                id: r.id,
-                agent: r.agent.and_then(|a| crate::skills::agent(&m.home, &a)),
-                task: r.task,
-                cwd: r.cwd,
-                cap: None,
-                session: Mutex::new(Some(r.session)),
-                state: Mutex::new(State::Stopped),
-                activity: Mutex::new("from an earlier run; send it a message to wake it".into()),
-                cost: Mutex::new(0.0),
-                reply: Mutex::new(String::new()),
-                pausing: Mutex::new(false),
-                conn: Default::default(),
-            }));
+            let agent = r.agent.and_then(|a| crate::skills::agent(&m.home, &a));
+            let c = Child::new(r.id, agent, r.task, r.cwd, None, Some(r.session), State::Idle, "from an earlier run; a message wakes it", true);
+            m.children.lock().unwrap().push(Arc::new(c));
         }
         m
     }
@@ -258,6 +293,7 @@ impl Manager {
                 task: c.task.lines().next().unwrap_or_default().chars().take(100).collect(),
                 state: match &*c.state.lock().unwrap() {
                     State::Failed(why) => format!("failed: {why}"),
+                    State::Idle if c.asleep.load(Ordering::SeqCst) => "asleep".into(),
                     s => s.word().to_string(),
                 },
                 activity: c.activity.lock().unwrap().clone(),
@@ -371,9 +407,7 @@ impl Manager {
             let _ = self.ledger.append(Entry::Command { command: label, escalate: false, decision: "refused".into(), reason: Some(format!("deny rule `{p}`")) });
             return Err(format!("blocked by the deny rule `{p}`"));
         }
-        if self.children.lock().unwrap().len() >= MAX_CHILDREN {
-            return Err(format!("this session keeps at most {MAX_CHILDREN} subagents; stop one first"));
-        }
+        self.make_room(None).await?;
         // What is left of the budget, less what the working subagents may still spend.
         let reserved: f64 = self
             .children
@@ -398,20 +432,7 @@ impl Manager {
             *n += 1;
             format!("a{n}")
         };
-        let child = Arc::new(Child {
-            id: id.clone(),
-            agent: def,
-            task: task.to_string(),
-            cwd,
-            cap,
-            session: Mutex::new(None),
-            state: Mutex::new(State::Starting),
-            activity: Mutex::new("starting".into()),
-            cost: Mutex::new(0.0),
-            reply: Mutex::new(String::new()),
-            pausing: Mutex::new(false),
-            conn: Default::default(),
-        });
+        let child = Arc::new(Child::new(id.clone(), def, task.to_string(), cwd, cap, None, State::Starting, "starting", false));
         self.children.lock().unwrap().push(child.clone());
         self.changed();
         self.prompt(child, task.to_string(), false);
@@ -423,6 +444,10 @@ impl Manager {
         let mut slot = c.conn.lock().await;
         if let (Some(conn), Some(sid)) = (slot.clone(), c.session.lock().unwrap().clone()) {
             return Ok((conn, sid));
+        }
+        if c.asleep.load(Ordering::SeqCst) {
+            self.make_room(Some(c)).await.map_err(anyhow::Error::msg)?;
+            c.asleep.store(false, Ordering::SeqCst);
         }
         let (mode, refuse) = self.mode_and_refusal(c);
         let p = self.parent.lock().unwrap().clone();
@@ -478,7 +503,8 @@ impl Manager {
                 }
             }
         });
-        let conn = Arc::new(Conn { tx, pending: Default::default(), next: AtomicU64::new(0), process: Mutex::new(StopOnDrop(Some(process))) });
+        let serial = CONN_SERIAL.fetch_add(1, Ordering::SeqCst);
+        let conn = Arc::new(Conn { serial, tx, pending: Default::default(), next: AtomicU64::new(0), process: Mutex::new(StopOnDrop(Some(process))) });
         // Read what it says: answers, updates, and permission requests.
         let (me, child, reader_conn) = (self.clone(), c.clone(), Arc::downgrade(&conn));
         let pending = conn.pending.clone();
@@ -508,13 +534,17 @@ impl Manager {
             }
             // Its process is gone: whatever waited for an answer gets none.
             pending.lock().unwrap().clear();
-            {
+            // Unless it was let go of on purpose (stopped, put to sleep) and maybe replaced since.
+            let mut slot = child.conn.lock().await;
+            if slot.as_ref().is_some_and(|c| c.serial == serial) {
+                slot.take();
+                child.asleep.store(true, Ordering::SeqCst);
                 let mut s = child.state.lock().unwrap();
                 if matches!(*s, State::Working | State::Starting) {
                     *s = State::Failed("its process ended".into());
                 }
             }
-            child.conn.lock().await.take();
+            drop(slot);
             me.changed();
         });
         conn.request("initialize", json!({"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "prima", "version": env!("CARGO_PKG_VERSION")}}))
@@ -571,6 +601,7 @@ impl Manager {
     fn prompt(self: &Arc<Self>, c: Arc<Child>, text: String, from_person: bool) {
         let me = self.clone();
         tokio::spawn(async move {
+            c.turns.fetch_add(1, Ordering::SeqCst);
             *c.state.lock().unwrap() = State::Working;
             *c.activity.lock().unwrap() = "thinking".into();
             c.reply.lock().unwrap().clear();
@@ -623,13 +654,75 @@ impl Manager {
                 Err(e) => {
                     let why = format!("{e:#}");
                     *c.state.lock().unwrap() = State::Failed(why.chars().take(200).collect());
+                    // Its process (if any) goes; a message starts a new one on its session.
+                    if let Some(conn) = c.conn.lock().await.take() {
+                        conn.terminate();
+                    }
+                    c.asleep.store(true, Ordering::SeqCst);
                     format!("[harness] Subagent {} failed: {why}", c.id)
                 }
             };
+            *c.since.lock().unwrap() = Instant::now();
             me.reports.lock().unwrap().push(report);
             (me.events)(Event::Reported(c.id.clone()));
             me.changed();
+            me.sleep_later(c);
         });
+    }
+
+    /// Put *c* to sleep once it has waited `sleep_after`, unless a new turn has begun by then.
+    fn sleep_later(self: &Arc<Self>, c: Arc<Child>) {
+        let Some(after) = self.sleep_after else { return };
+        let (me, turn) = (self.clone(), c.turns.load(Ordering::SeqCst));
+        tokio::spawn(async move {
+            tokio::time::sleep(after).await;
+            if c.turns.load(Ordering::SeqCst) == turn {
+                me.put_to_sleep(&c).await;
+            }
+        });
+    }
+
+    /// End *c*'s process if it is waiting (idle or paused); its conversation stays in its session.
+    async fn put_to_sleep(&self, c: &Child) -> bool {
+        let mut slot = c.conn.lock().await;
+        // Checked with the connection held: a turn that begins takes it first, or finds it gone and loads anew.
+        if !c.waiting() {
+            return false;
+        }
+        if let Some(conn) = slot.take() {
+            conn.terminate();
+        }
+        c.asleep.store(true, Ordering::SeqCst);
+        drop(slot);
+        self.changed();
+        true
+    }
+
+    /// Room for one more process (besides *waking*'s): when [`MAX_AWAKE`] are awake, the one waiting longest
+    /// falls asleep; when all of them work, there is none.
+    async fn make_room(&self, waking: Option<&Child>) -> Result<(), String> {
+        loop {
+            let mut awake: Vec<Arc<Child>> = self
+                .children
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|c| !c.asleep.load(Ordering::SeqCst) && !waking.is_some_and(|w| std::ptr::eq(w, c.as_ref())))
+                .cloned()
+                .collect();
+            if awake.len() < MAX_AWAKE {
+                return Ok(());
+            }
+            awake.retain(|c| c.waiting());
+            awake.sort_by_key(|c| *c.since.lock().unwrap());
+            let Some(oldest) = awake.first() else {
+                return Err(format!("{MAX_AWAKE} subagents are working; wait for one (`prima agent wait`) or stop one"));
+            };
+            if !self.put_to_sleep(oldest).await {
+                // It began a turn meanwhile; look again.
+                tokio::task::yield_now().await;
+            }
+        }
     }
 
     /// More to do for *id*: given at its next step while it works, else a new turn (waking it, after a restart
@@ -690,6 +783,7 @@ impl Manager {
         if let Some(conn) = c.conn.lock().await.take() {
             conn.terminate();
         }
+        c.asleep.store(true, Ordering::SeqCst);
         *c.activity.lock().unwrap() = "stopped".into();
         self.changed();
         Ok(format!("{id} stopped"))
