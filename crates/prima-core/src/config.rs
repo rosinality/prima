@@ -111,6 +111,21 @@ pub struct Config {
     pub editor_mode: String,
     /// Capture the mouse for scrolling and clicks; off leaves selection to the terminal.
     pub mouse: bool,
+    pub subagents: SubagentsConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct SubagentsConfig {
+    /// When a subagent reports while the session is idle, start a turn with its report (in the terminal). Off,
+    /// reports wait for your next message.
+    pub wake: bool,
+}
+
+impl Default for SubagentsConfig {
+    fn default() -> Self {
+        Self { wake: true }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -147,6 +162,7 @@ impl Default for Config {
             theme: "auto".into(),
             editor_mode: "emacs".into(),
             mouse: true,
+            subagents: Default::default(),
         }
     }
 }

@@ -66,6 +66,8 @@ pub async fn run(
     if let Some(d) = def {
         agent.apply_definition(d);
     }
+    // Nobody will wake this run later: a turn waits for its subagents and goes on with their reports.
+    agent.wait_for_subagents = true;
     let blocks_before = agent.counters().in_all;
     if !json {
         eprintln!("session {id} · {} · {} · mode {}", spec.name, agent.model_name, agent.mode());

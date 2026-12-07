@@ -38,6 +38,10 @@ pub enum Event {
     Retry { wait_s: f64, reason: String },
     /// Messages the person queued while the model worked, now given to it.
     Delivered(Vec<String>),
+    /// The session's subagents, whenever one changes.
+    Subagents(Vec<crate::subagents::Info>),
+    /// A subagent finished a turn; its report waits for the model.
+    Reported(String),
     TurnEnd { status: Status, reply: String },
 }
 
@@ -102,8 +106,16 @@ pub struct Agent<M: Model, R: Reviewer> {
     redo: Vec<(String, String)>,
     /// Notes for the model, sent before the person's next message.
     notes: Vec<String>,
-    /// Messages the person sent while the model worked, given to it at its next step.
-    inbox: Arc<std::sync::Mutex<Vec<String>>>,
+    /// Messages sent while the model worked, given to it at its next step.
+    inbox: Arc<std::sync::Mutex<Vec<Queued>>>,
+    /// The session's subagents, once one was started.
+    manager: Option<Arc<crate::subagents::Manager>>,
+    /// Limits a parent session set (this one a subagent), taken up before the next command.
+    limits: Arc<std::sync::Mutex<Option<ExternalLimits>>>,
+    /// The refusal an agent definition sets (`escalate: false`), which a parent's limits never lift.
+    def_refuse: Option<String>,
+    /// At the end of a turn, wait for working subagents and go on with their reports (headless runs).
+    pub wait_for_subagents: bool,
 }
 
 impl<M: Model, R: Reviewer> Agent<M, R> {
@@ -169,6 +181,10 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
             redo: Vec::new(),
             notes: Vec::new(),
             inbox: Default::default(),
+            manager: None,
+            limits: Default::default(),
+            def_refuse: None,
+            wait_for_subagents: false,
         };
         a.snapshots = crate::snapshot::Snapshots::new(&a.home, &a.workdir, &a.session.id);
         a.save()?;
@@ -186,6 +202,14 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
     pub fn set_mode(&mut self, mode: crate::config::Mode) {
         self.gate.mode = mode;
         self.cfg.mode = mode;
+        if let Some(m) = &self.manager {
+            m.update_parent(self.parent_state());
+        }
+    }
+
+    /// For a subagent whose parent has a person to ask: once paused, ask (through the parent) instead of refusing.
+    pub fn set_refuse_when_paused(&mut self, refuse: bool) {
+        self.gate.refuse_when_paused = refuse;
     }
 
     /// Run as a subagent of the session whose ledger is *parent_ledger*: the person's messages there are the
@@ -215,11 +239,12 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
     /// Run as the agent definition *def*: its instructions join the first message, and its limits apply. Its
     /// model, provider and budget are chosen before the session starts.
     pub fn apply_definition(&mut self, def: crate::skills::AgentDef) {
-        if !def.escalate && self.gate.refuse_escalation.is_none() {
-            self.gate.refuse_escalation = Some(format!(
-                "the agent definition `{}` keeps this agent in the sandbox; report back what needs running outside it",
-                def.name
-            ));
+        if !def.escalate {
+            let why = format!("the agent definition `{}` keeps this agent in the sandbox; report back what needs running outside it", def.name);
+            self.def_refuse = Some(why.clone());
+            if self.gate.refuse_escalation.is_none() {
+                self.gate.refuse_escalation = Some(why);
+            }
         }
         self.role = Some(def);
     }
@@ -333,7 +358,7 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
         let subagents = if self.depth() < MAX_DEPTH {
             let exe = crate::mcp::own_command();
             let mut line = format!(
-                "\nsubagents: `{exe} -p 'TASK'` in a command hands a self-contained task to a fresh agent in this directory and prints its final reply; it has its own context, and its cost counts toward this session. `{exe} -p 'A' -p 'B'` runs several at once (up to {MAX_PARALLEL}) and prints each reply under its own heading"
+                "\nsubagents: hand a self-contained task to a fresh agent (its own context, this directory, cost counted here) with `{exe} agent start 'TASK'` in a command: it returns an id (a1, …) at once and the subagent works in the background, so start several for parallel work and carry on; each reports to you when done. Then `{exe} agent wait [ID…]` to block for replies, `agent send ID 'MORE'`, `agent pause|resume|stop ID`, `agent list`. For one quick task whose answer you need in the same command, `{exe} -p 'TASK'` waits and prints the reply. Do not detach `prima -p` with nohup or &: use `agent start`"
             );
             let defs = crate::skills::agents(&self.home);
             if !defs.is_empty() {
@@ -576,24 +601,42 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
 
     /// Where messages sent while the model works go; the interface adds to it and may take the last one back
     /// until the model reads them.
-    pub fn inbox(&self) -> Arc<std::sync::Mutex<Vec<String>>> {
+    pub fn inbox(&self) -> Arc<std::sync::Mutex<Vec<Queued>>> {
         self.inbox.clone()
     }
 
-    /// Give the model what the person queued, recorded as theirs; returns whether there was anything.
+    /// Give the model what was queued, each recorded by whose it is: the person's as theirs (with their own
+    /// `/NAME` expanded), a parent agent's as the parent's, as typed. Returns whether there was anything.
     fn deliver_queued(&mut self) -> Result<bool> {
-        let queued: Vec<String> = std::mem::take(&mut *self.inbox.lock().unwrap());
+        let queued: Vec<Queued> = std::mem::take(&mut *self.inbox.lock().unwrap());
         if queued.is_empty() {
             return Ok(false);
         }
-        for typed in &queued {
-            let (text, ledger_text) = self.person_text(typed);
-            self.ledger.append(Entry::User { text: ledger_text })?;
-            self.push_user_text(&text);
+        for q in &queued {
+            if q.person {
+                let (text, ledger_text) = self.person_text(&q.text);
+                self.ledger.append(Entry::User { text: ledger_text })?;
+                self.push_user_text(&text);
+            } else {
+                self.ledger.append(Entry::Delegated { text: q.text.clone() })?;
+                self.push_user_text(&format!("[from the agent that started you]\n{}", q.text));
+            }
         }
         self.save()?;
-        self.emit(Event::Delivered(queued));
+        self.emit(Event::Delivered(queued.into_iter().filter(|q| q.person).map(|q| q.text).collect()));
         Ok(true)
+    }
+
+    /// After a turn ended: messages queued at its very end start the next steps at once. `None` when there were
+    /// none.
+    pub async fn continue_queued(&mut self, cancel: &CancellationToken) -> Result<Option<(Status, String)>> {
+        if !self.deliver_queued()? {
+            return Ok(None);
+        }
+        let (status, reply) = self.work(cancel).await?;
+        self.save()?;
+        self.emit(Event::TurnEnd { status, reply: reply.clone() });
+        Ok(Some((status, reply)))
     }
 
     pub async fn submit(&mut self, typed: &str, cancel: &CancellationToken) -> Result<(Status, String)> {
@@ -603,7 +646,14 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
     /// A message with things attached for the model only (the output of a command the person ran, an image): the
     /// ledger records what was typed, never what is attached.
     pub async fn submit_with(&mut self, typed: &str, attached: &[Attachment], cancel: &CancellationToken) -> Result<(Status, String)> {
-        let (text, ledger_text) = self.person_text(typed);
+        let person = !self.delegated;
+        self.submit_from(typed, attached, person, cancel).await
+    }
+
+    /// A message from the person (*person*) or, for a subagent, from the agent that started it: recorded as
+    /// whose it is. Only the person's own `/NAME` expands.
+    pub async fn submit_from(&mut self, typed: &str, attached: &[Attachment], person: bool, cancel: &CancellationToken) -> Result<(Status, String)> {
+        let (text, ledger_text) = if person { self.person_text(typed) } else { (typed.to_string(), typed.to_string()) };
         let text = text.as_str();
         self.adopt_edit();
         // Where this message starts, for a rewind: before anything this message adds, since a provider's format may
@@ -652,7 +702,7 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
             let handle = self.snapshots.clone().ok().map(|s| tokio::task::spawn_blocking(move || s.take()));
             self.pending_snap = Some((handle, record));
         }
-        self.ledger.append(if self.delegated { Entry::Delegated { text: typed.to_string() } } else { Entry::User { text: ledger_text } })?;
+        self.ledger.append(if person { Entry::User { text: ledger_text } } else { Entry::Delegated { text: typed.to_string() } })?;
         self.save()?;
         let (status, reply) = self.work(cancel).await?;
         self.finish_snapshot().await;
@@ -757,9 +807,25 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
                     continue;
                 }
                 self.save()?;
-                // Messages queued while it wrote this reply: the turn goes on with them.
-                if !self.delegated && self.deliver_queued()? {
+                // Messages queued while it wrote this reply, and reports of subagents: the turn goes on with them.
+                let queued = self.deliver_queued()?;
+                let reported = self.deliver_reports()?;
+                if queued || reported {
                     continue;
+                }
+                // Headless: nobody will wake this session later, so it waits for its subagents.
+                if self.wait_for_subagents && self.subagents_working() > 0 {
+                    let m = self.manager.clone().unwrap();
+                    self.emit(Event::Notice(format!("waiting for {} subagent(s) to report", m.working())));
+                    while m.working() > 0 && m.reports.lock().unwrap().is_empty() && !cancel.is_cancelled() {
+                        tokio::select! {
+                            _ = m.changed_within(Duration::from_secs(60)) => {}
+                            _ = cancel.cancelled() => {}
+                        }
+                    }
+                    if self.deliver_reports()? {
+                        continue;
+                    }
                 }
                 return Ok((Status::Done, resp.text));
             }
@@ -790,6 +856,7 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
             self.emit(Event::Meter(line));
             if !cancel.is_cancelled() {
                 self.deliver_queued()?;
+                self.deliver_reports()?;
             }
             if cancel.is_cancelled() {
                 return Ok((Status::Interrupted, String::new()));
@@ -815,6 +882,7 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
         };
         let escalate = input["escalate"].as_bool().unwrap_or(false);
         self.emit(Event::ToolStart { id: id.clone(), command: command.clone(), escalate });
+        self.apply_external_limits();
         // The person's own policy sees every command first, in every mode; it can only refuse.
         if let Some(hook) = self.cfg.hooks.pre_bash.clone() {
             let input = json!({
@@ -869,7 +937,10 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
                 let out = self.session.outputs_dir().join(format!("{:04}-{k}.txt", self.meter.totals.turn));
                 let secret_envs: Vec<String> =
                     self.cfg.api_key_env.iter().cloned().chain(self.cfg.shell_environment_policy.exclude.iter().cloned()).collect();
-                let subagents = self.subagents();
+                let subagents = self.manager();
+                if let Some(m) = &subagents {
+                    m.begin_command();
+                }
                 let run = bash::Run {
                     command: &command,
                     timeout_s: timeout,
@@ -880,15 +951,19 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
                     max_chars: self.cfg.tool_output_max_chars,
                     session_dir: &self.session.dir,
                     secret_envs: &secret_envs,
-                    broker: subagents.as_ref().map(|s| s as &dyn crate::broker::Broker),
+                    broker: subagents.map(|s| std::sync::Arc::new(s) as std::sync::Arc<dyn crate::broker::Broker>),
                 };
                 let outcome = bash::run(run, cancel).await;
-                if let Some(s) = &subagents {
-                    let spent = *s.spent.lock().unwrap();
-                    if spent > 0.0 {
-                        self.meter.record_subagents(spent);
+                self.bill_subagents();
+                // A `prima -p` still working after its command ended was meant for the background: say how.
+                if let Some(m) = &self.manager {
+                    let left = m.end_command();
+                    if !left.is_empty() {
+                        m.reports.lock().unwrap().push(format!(
+                            "[harness] `prima -p` subagent(s) {} outlived the command that started them (detached, or cut off by its timeout); they go on and report here. For background work, use `prima agent start 'TASK'`: it returns at once, and `prima agent wait` collects replies.",
+                            left.join(", ")
+                        ));
                     }
-                    self.gate.add_blocks(*s.blocks.lock().unwrap());
                 }
                 match outcome {
                     Ok(o) => {
@@ -925,6 +1000,9 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
     /// Put the files back as they were before the person's last message; each further call goes one message
     /// further back. The model is told at the next message.
     pub async fn undo(&mut self) -> Result<String> {
+        if self.subagents_working() > 0 {
+            anyhow::bail!("subagents are working in this folder; pause or stop them first (/agents)");
+        }
         self.finish_snapshot().await;
         let snaps = self.snapshots.clone().map_err(anyhow::Error::msg)?;
         let records: Vec<_> = crate::snapshot::records(&self.session.state_dir()).into_iter().filter(|r| !r.tree.is_empty()).collect();
@@ -959,6 +1037,9 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
     /// dropped, the files are put back as they were then, and the message is returned to be edited and sent again.
     /// The ledger keeps everything, and records that the person withdrew what they said from there on.
     pub async fn rewind(&mut self, index: usize) -> Result<String> {
+        if self.subagents_working() > 0 {
+            anyhow::bail!("subagents are working in this folder; pause or stop them first (/agents)");
+        }
         self.finish_snapshot().await;
         let records = crate::snapshot::records(&self.session.state_dir());
         let Some(r) = records.get(index).cloned() else { anyhow::bail!("no such message") };
@@ -989,6 +1070,9 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
 
     /// Take back the last `/undo`: the files as they were just before it.
     pub async fn redo(&mut self) -> Result<String> {
+        if self.subagents_working() > 0 {
+            anyhow::bail!("subagents are working in this folder; pause or stop them first (/agents)");
+        }
         let snaps = self.snapshots.clone().map_err(anyhow::Error::msg)?;
         let Some((tree, text)) = self.redo.pop() else { anyhow::bail!("no /undo to take back") };
         let t = tree.clone();
@@ -1037,246 +1121,144 @@ pub fn builtin_prompt(name: &str) -> Option<&'static str> {
 /// How deep subagents may nest: a session started by a person is depth 0.
 pub const MAX_DEPTH: u32 = 2;
 
-impl<M: Model, R: Reviewer> Agent<M, R> {
-    /// What answers a command's `prima -p` while it runs: `None` when this program cannot be found again.
-    fn subagents(&self) -> Option<Subagents> {
-        let exe = std::env::current_exe().ok()?;
-        let mode = self.gate.mode;
-        let (child_mode, refuse) = match mode {
-            crate::config::Mode::Yolo => ("yolo", None),
-            crate::config::Mode::Ask => ("auto", Some("the parent session is in ask mode and a subagent has nobody to ask; report back what needs running outside the sandbox".to_string())),
-            crate::config::Mode::Auto if self.gate.counters.paused => ("auto", Some("auto mode is paused in the parent session; report back what needs running outside the sandbox".to_string())),
-            crate::config::Mode::Auto => ("auto", self.gate.refuse_escalation.clone()),
-        };
-        Some(Subagents {
-            exe,
-            workdir: self.workdir.canonicalize().unwrap_or_else(|_| self.workdir.clone()),
-            mode: child_mode,
-            refuse_escalation: refuse,
-            depth: self.depth(),
-            home: self.home.clone(),
-            provider: self.provider.clone(),
-            model: self.model_name.clone(),
-            budget: self.cfg.max_cost_usd.map(|m| (m - self.meter.totals.cost_usd).max(0.0)),
-            deny: self.gate.deny.clone(),
-            counters: self.gate.counters.clone(),
-            ledger: self.ledger.clone(),
-            events: self.events.clone(),
-            spent: Default::default(),
-            blocks: Default::default(),
-        })
-    }
-}
-
-/// Starts a subagent for a command that runs `prima -p TASK`: a separate prima, outside the sandbox (it needs the
-/// API key and the network), in the same mode with the same rules, in this session's working directory or below.
-/// Its own commands go through its own sandbox and gate. What it spends is added to this session's meter.
-pub struct Subagents {
-    exe: PathBuf,
-    workdir: PathBuf,
-    mode: &'static str,
-    refuse_escalation: Option<String>,
-    depth: u32,
-    home: PathBuf,
-    provider: String,
-    model: String,
-    budget: Option<f64>,
-    deny: Vec<String>,
-    counters: Counters,
-    ledger: Ledger,
-    events: EventFn,
-    pub spent: std::sync::Mutex<f64>,
-    /// Classifier blocks the subagents met, for this session's counters.
-    pub blocks: std::sync::Mutex<u32>,
-}
-
 /// Most subagents one `prima -p A -p B …` starts at once.
 pub const MAX_PARALLEL: usize = 8;
 
-#[async_trait::async_trait]
-impl crate::broker::Broker for Subagents {
-    async fn handle(&self, req: Value) -> Value {
-        match req["op"].as_str() {
-            Some("subagent") => self.one(&req, 1).await,
-            // Several at once: each is its own request, judged and labelled as if alone, with an equal share of
-            // what is left of the budget.
-            Some("subagents") => {
-                let tasks: Vec<&str> = req["tasks"].as_array().map(|t| t.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
-                if tasks.is_empty() || tasks.len() > MAX_PARALLEL {
-                    return json!({"status": "error", "reply": format!("give 1 to {MAX_PARALLEL} tasks")});
-                }
-                let reqs: Vec<Value> = tasks.iter().map(|t| json!({"task": t, "cwd": req["cwd"], "agent": req["agent"]})).collect();
-                let results = futures_util::future::join_all(reqs.iter().map(|r| self.one(r, reqs.len()))).await;
-                let all_done = results.iter().all(|r| r["status"] == "done");
-                json!({"status": if all_done { "done" } else { "partial" }, "reply": "", "results": results})
-            }
-            _ => json!({"status": "error", "reply": format!("prima does not know the request {}", req["op"])}),
+impl<M: Model, R: Reviewer> Agent<M, R> {
+    /// What this session is now, for its subagents' limits.
+    fn parent_state(&self) -> crate::subagents::ParentState {
+        crate::subagents::ParentState {
+            mode: self.gate.mode,
+            paused: self.gate.counters.paused,
+            counters: self.gate.counters.clone(),
+            budget_left: self.cfg.max_cost_usd.map(|m| (m - self.meter.totals.cost_usd).max(0.0)),
+            person: self.approver.present(),
         }
+    }
+
+    /// The session's subagents: made on first use, kept until the session ends. `None` when this program cannot
+    /// be found again.
+    pub fn manager(&mut self) -> Option<Arc<crate::subagents::Manager>> {
+        if self.manager.is_none() {
+            let exe = std::env::current_exe().ok()?;
+            self.manager = Some(crate::subagents::Manager::new(
+                exe,
+                self.workdir.canonicalize().unwrap_or_else(|_| self.workdir.clone()),
+                self.home.clone(),
+                self.session.state_dir(),
+                self.session.id.clone(),
+                self.depth(),
+                self.provider.clone(),
+                self.model_name.clone(),
+                self.gate.deny.clone(),
+                self.ledger.clone(),
+                self.events.clone(),
+                self.approver.clone(),
+                self.parent_state(),
+            ));
+        }
+        let m = self.manager.clone()?;
+        m.update_parent(self.parent_state());
+        Some(m)
+    }
+
+    /// What the subagents spent and the blocks they met, onto this session's meter and counters.
+    fn bill_subagents(&mut self) {
+        if let Some(m) = &self.manager {
+            let (spent, blocks) = m.take_unbilled();
+            if spent > 0.0 {
+                self.meter.record_subagents(spent);
+            }
+            self.gate.add_blocks(blocks);
+        }
+    }
+
+    /// Give the model what its subagents reported (their words, never the person's); whether there was anything.
+    fn deliver_reports(&mut self) -> Result<bool> {
+        let Some(m) = self.manager.clone() else { return Ok(false) };
+        self.bill_subagents();
+        let reports: Vec<String> = std::mem::take(&mut *m.reports.lock().unwrap());
+        if reports.is_empty() {
+            return Ok(false);
+        }
+        for r in &reports {
+            self.push_user_text(r);
+        }
+        self.save()?;
+        Ok(true)
+    }
+
+    /// A turn started by what subagents reported while this session was idle: no message of the person's. Does
+    /// nothing when there is nothing to report.
+    pub async fn wake(&mut self, cancel: &CancellationToken) -> Result<(Status, String)> {
+        self.adopt_edit();
+        let dialect = self.model.dialect();
+        let open: Vec<ToolResult> = dialect
+            .open_calls(&self.messages)
+            .into_iter()
+            .map(|id| ToolResult { id, output: "[interrupted by the person]".into(), is_error: true })
+            .collect();
+        if !open.is_empty() {
+            dialect.push_results(&mut self.messages, &open, None);
+        }
+        if !self.deliver_reports()? {
+            return Ok((Status::Done, String::new()));
+        }
+        let (status, reply) = self.work(cancel).await?;
+        self.save()?;
+        self.emit(Event::TurnEnd { status, reply: reply.clone() });
+        Ok((status, reply))
+    }
+
+    /// Whether any subagent is working, so that what rewrites the folder (undo, rewind) waits.
+    pub fn subagents_working(&self) -> usize {
+        self.manager.as_ref().map(|m| m.working()).unwrap_or(0)
+    }
+
+    /// The handle through which a parent tightens this subagent's limits while it works.
+    pub fn limits_handle(&self) -> Arc<std::sync::Mutex<Option<ExternalLimits>>> {
+        self.limits.clone()
+    }
+
+    /// Take up limits a parent set since the last command.
+    fn apply_external_limits(&mut self) {
+        let Some(l) = self.limits.lock().unwrap().take() else { return };
+        if let Some(m) = l.mode {
+            self.gate.mode = m;
+            self.cfg.mode = m;
+        }
+        self.gate.refuse_escalation = l.refuse.or_else(|| self.def_refuse.clone());
+        self.gate.refuse_when_paused = !l.person;
+        if let Some(c) = l.counters {
+            self.gate.counters.in_a_row = self.gate.counters.in_a_row.max(c.in_a_row);
+            self.gate.counters.in_all = self.gate.counters.in_all.max(c.in_all);
+            self.gate.counters.paused |= c.paused;
+        }
+        self.gate.counters.paused |= l.paused;
     }
 }
 
-impl Subagents {
-    /// One subagent, given *share* of what is left of the budget (`1/share`).
-    async fn one(&self, req: &Value, share: usize) -> Value {
-        let no = |status: &str, why: String| json!({"status": status, "reply": why});
-        let Some(task) = req["task"].as_str().filter(|t| !t.trim().is_empty()) else {
-            return no("error", "a subagent needs a task".into());
-        };
-        if self.depth >= MAX_DEPTH {
-            return no("refused", format!("subagents nest at most {MAX_DEPTH} deep; do this task here"));
-        }
-        // A subagent's sandbox lets it write its working directory, so it may not start above this one.
-        let cwd = match req["cwd"].as_str().map(PathBuf::from).unwrap_or_else(|| self.workdir.clone()).canonicalize() {
-            Ok(c) if c.starts_with(&self.workdir) => c,
-            _ => return no("refused", format!("a subagent works in {} or below it", self.workdir.display())),
-        };
-        // A named agent: the person's definition, which may only narrow what the subagent gets.
-        let def = match req["agent"].as_str().filter(|n| !n.is_empty()) {
-            None => None,
-            Some(name) => match crate::skills::agent(&self.home, name) {
-                Some(d) => Some(d),
-                None => {
-                    let known: Vec<String> = crate::skills::agents(&self.home).into_iter().map(|a| a.name).collect();
-                    return no("error", format!("there is no agent `{name}`; defined: {}", if known.is_empty() { "none".into() } else { known.join(", ") }));
-                }
-            },
-        };
-        let agent_arg = def.as_ref().map(|d| format!("--agent {} ", d.name)).unwrap_or_default();
-        let quoted = serde_json::to_string(&task.chars().take(2000).collect::<String>()).unwrap_or_default();
-        let label = format!("prima {agent_arg}-p {quoted}");
-        // A rule written for subagents in general (`prima -p *`) holds for named ones too.
-        let plain = format!("prima -p {quoted}");
-        if let Some(p) = self.deny.iter().find(|p| crate::gate::wildcard(p, &label) || crate::gate::wildcard(p, &plain)) {
-            let _ = self.ledger.append(Entry::Command { command: label, escalate: false, decision: "refused".into(), reason: Some(format!("deny rule `{p}`")) });
-            return no("refused", format!("blocked by the deny rule `{p}`"));
-        }
-        // What is left of the budget after the subagents this command already started.
-        let budget = self.budget.map(|b| (b - *self.spent.lock().unwrap()).max(0.0) / share as f64);
-        let budget = match (budget, def.as_ref().and_then(|d| d.max_cost_usd)) {
-            (Some(b), Some(m)) => Some(b.min(m)),
-            (b, m) => b.or(m),
-        };
-        if budget.is_some_and(|b| b <= 0.0) {
-            return no("refused", "the budget for a subagent is spent (max_cost_usd of the session or the agent definition)".into());
-        }
-        // Blocks so far in this command count too, so a second subagent starts where the first left off.
-        let mut counters = self.counters.clone();
-        let earlier = *self.blocks.lock().unwrap();
-        counters.in_a_row += earlier;
-        counters.in_all += earlier;
-        let _ = self.ledger.append(Entry::Command { command: label, escalate: false, decision: "subagent".into(), reason: None });
-        let first: String = task.lines().next().unwrap_or_default().chars().take(100).collect();
-        (self.events)(Event::Notice(format!("subagent started: {first}")));
-
-        let mut cmd = tokio::process::Command::new(&self.exe);
-        // A definition's model brings its own provider, or lets the model name choose one.
-        // Another provider without a model: that provider's default.
-        let (provider, model) = match def.as_ref().map(|d| (d.provider.clone(), d.model.clone())) {
-            Some((p, Some(m))) => (p, Some(m)),
-            Some((Some(p), None)) => (Some(p), None),
-            _ => (Some(self.provider.clone()), Some(self.model.clone())),
-        };
-        // `escalate: false` means the sandbox, even under a yolo parent: auto mode, with every escalation refused.
-        let mode = if def.as_ref().is_some_and(|d| !d.escalate) && self.mode == "yolo" { "auto" } else { self.mode };
-        cmd.args(["-p", task, "--json", "--mode", mode]);
-        if let Some(m) = &model {
-            cmd.arg("--model").arg(m);
-        }
-        if let Some(p) = &provider {
-            cmd.arg("--provider").arg(p);
-        }
-        if let Some(d) = &def {
-            cmd.arg("--agent").arg(&d.name);
-        }
-        let depth = if def.as_ref().is_some_and(|d| !d.subagents) { MAX_DEPTH } else { self.depth + 1 };
-        cmd.current_dir(&cwd)
-            .env("PRIMA_DEPTH", depth.to_string())
-            .env("PRIMA_PARENT_LEDGER", self.ledger.path())
-            .env_remove("PRIMA_BROKER")
-            .env_remove("PRIMA_SANDBOXED")
-            .env_remove("PRIMA_SESSION")
-            .env_remove("PRIMA_SUBAGENT_NO_ESCALATE")
-            .env_remove("PRIMA_PARENT_COUNTERS")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-        if let Some(b) = budget {
-            cmd.arg("--max-cost").arg(format!("{b:.4}"));
-        }
-        cmd.env("PRIMA_PARENT_COUNTERS", serde_json::to_string(&counters).unwrap_or_default());
-        let refuse = self.refuse_escalation.clone().or_else(|| {
-            def.as_ref().filter(|d| !d.escalate).map(|d| format!("the agent definition `{}` keeps this agent in the sandbox; report back what needs running outside it", d.name))
-        });
-        if let Some(r) = &refuse {
-            cmd.env("PRIMA_SUBAGENT_NO_ESCALATE", r);
-        }
-        let mut guard = match cmd.spawn() {
-            Ok(c) => StopOnDrop(Some(c)),
-            Err(e) => return no("error", format!("could not start a subagent ({e})")),
-        };
-        let child = guard.0.as_mut().unwrap();
-        let stdout = child.stdout.take().unwrap();
-        let mut stderr = child.stderr.take().unwrap();
-        let err_tail = tokio::spawn(async move {
-            let mut s = String::new();
-            let _ = tokio::io::AsyncReadExt::read_to_string(&mut stderr, &mut s).await;
-            s
-        });
-        let mut lines = tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(stdout));
-        let mut result: Option<Value> = None;
-        while let Ok(Some(line)) = lines.next_line().await {
-            let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
-            match v["type"].as_str() {
-                Some("tool_start") => {
-                    let c: String = v["command"].as_str().unwrap_or_default().lines().next().unwrap_or_default().chars().take(120).collect();
-                    (self.events)(Event::Notice(format!("  subagent $ {c}")));
-                }
-                Some("result") => result = Some(v),
-                _ => {}
-            }
-        }
-        if let Some(mut c) = guard.0.take() {
-            let _ = c.wait().await;
-        }
-        let Some(r) = result else {
-            let tail: String = err_tail.await.unwrap_or_default().chars().rev().take(1500).collect::<Vec<_>>().into_iter().rev().collect();
-            return no("error", format!("the subagent ended without a result: {}", tail.trim()));
-        };
-        let cost = r["cost_usd"].as_f64().unwrap_or(0.0);
-        *self.spent.lock().unwrap() += cost;
-        *self.blocks.lock().unwrap() += r["blocks"].as_u64().unwrap_or(0) as u32;
-        let status = r["status"].as_str().unwrap_or("error").to_string();
-        (self.events)(Event::Notice(format!("subagent finished ({status}, ${cost:.2}): {first}")));
-        json!({"status": status, "reply": r["reply"], "cost_usd": cost, "session": r["session"]})
-    }
+/// Limits a parent session sets on its subagent while it works.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ExternalLimits {
+    pub mode: Option<crate::config::Mode>,
+    pub refuse: Option<String>,
+    pub paused: bool,
+    pub person: bool,
+    pub counters: Option<Counters>,
 }
 
-/// A subagent left running when its command ends (timeout, interrupt) is interrupted like a person would: SIGINT,
-/// which makes it stop its own command, then a kill if it has not gone within five seconds. A plain kill would
-/// leave its command, which runs in a process group of its own, behind.
-struct StopOnDrop(Option<tokio::process::Child>);
-
-impl Drop for StopOnDrop {
-    fn drop(&mut self) {
-        let Some(mut child) = self.0.take() else { return };
-        if let Some(pid) = child.id() {
-            // SAFETY: a signal to a child we spawned and still hold, so its pid cannot have been reused.
-            unsafe { libc::kill(pid as i32, libc::SIGINT) };
-        }
-        if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            rt.spawn(async move {
-                if tokio::time::timeout(Duration::from_secs(5), child.wait()).await.is_err() {
-                    let _ = child.kill().await;
-                }
-            });
-        }
-    }
+/// A message sent while the model works: its text, and whether it is the person's (else the parent agent's).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Queued {
+    pub text: String,
+    pub person: bool,
 }
 
 pub fn bash_tool() -> ToolSpec {
     ToolSpec {
         name: "bash".into(),
-        description: "Run a bash command (bash -lc) in the working directory and return its combined stdout and stderr with the exit code. The process group is killed after timeout_s seconds (default 120). For a job that should keep running, start it detached and log to a file (nohup CMD > LOG 2>&1 &), then read LOG later.".into(),
+        description: "Run a bash command (bash -lc) in the working directory and return its combined stdout and stderr with the exit code. The process group is killed after timeout_s seconds (default 120). For a job that should keep running, start it detached and log to a file (nohup CMD > LOG 2>&1 &), then read LOG later. Work for another agent goes to a background subagent (prima agent start), not to a detached prima -p.".into(),
         schema: json!({
             "type": "object",
             "properties": {

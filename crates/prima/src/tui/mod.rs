@@ -33,7 +33,7 @@ enum ToUi {
         id: String,
         workdir: PathBuf,
         note: String,
-        inbox: Arc<Mutex<Vec<String>>>,
+        inbox: Arc<Mutex<Vec<prima_core::agent::Queued>>>,
     },
     Model(String),
     Files(Vec<String>),
@@ -47,6 +47,8 @@ enum ToUi {
 
 enum ToAgent {
     Submit { text: String, attached: Vec<prima_core::agent::Attachment> },
+    /// A subagent reported while the session was idle: a turn with its report.
+    Wake,
     SetMode(Mode),
     Op(app::Op),
 }
@@ -117,6 +119,7 @@ pub async fn run(base: Config, cfg: Config, spec: Spec, home: PathBuf, session: 
     });
     let approver: Arc<dyn prima_core::gate::Approver> = Arc::new(UiApprover(ui_tx.clone()));
     let (theme, editor_mode, mouse, notify) = (cfg.theme.clone(), cfg.editor_mode.clone(), cfg.mouse, cfg.notify.clone());
+    let wake = cfg.subagents.wake;
     let mut agent = crate::build_agent(cfg, &spec, home.clone(), session, cwd.clone(), &key, approver.clone(), events.clone())?;
     let mut app = App::new(&agent.model_name, agent.mode(), &agent.session.id);
     restore_history(&mut app, &agent.shown());
@@ -201,6 +204,34 @@ pub async fn run(base: Config, cfg: Config, spec: Spec, home: PathBuf, session: 
                     Err(err) => Item::Error(format!("{err:#}")),
                 }),
                 ToAgent::Op(app::Op::Status) => show(Item::Notice(status(&agent))),
+                ToAgent::Op(app::Op::Agent { id, action, text }) => {
+                    let Some(m) = agent.manager() else {
+                        show(Item::Error("subagents need prima's own program, which could not be found".into()));
+                        continue;
+                    };
+                    let r = match action.as_str() {
+                        // The person's words: only the interface marks an instruction so.
+                        "send" => m.send(&id, &text, true).await,
+                        "resume" => m.send(&id, "Continue where you left off.", true).await,
+                        "pause" => m.pause(&id).await,
+                        "stop" => m.stop(&id).await,
+                        other => Err(format!("unknown action {other}")),
+                    };
+                    show(match r {
+                        Ok(m) => Item::Notice(m),
+                        Err(e) => Item::Error(e),
+                    });
+                }
+                ToAgent::Wake => {
+                    let token = {
+                        let mut c = agent_cancel.lock().unwrap();
+                        *c = CancellationToken::new();
+                        c.clone()
+                    };
+                    if let Err(e) = agent.wake(&token).await {
+                        let _ = done_tx.send(ToUi::Agent(Event::TurnEnd { status: Status::Error, reply: format!("{e:#}") }));
+                    }
+                }
                 ToAgent::Op(app::Op::RewindList) => {
                     let _ = done_tx.send(ToUi::RewindPoints(agent.rewind_points()));
                 }
@@ -420,9 +451,17 @@ pub async fn run(base: Config, cfg: Config, spec: Spec, home: PathBuf, session: 
                         Event::TurnEnd { status, .. } => Some(*status),
                         _ => None,
                     };
+                    let reported = matches!(&e, Event::Reported(_));
                     app.apply(e);
                     if let Some(status) = ended {
                         after_turn(&mut app, status, &agent_tx);
+                    }
+                    // A report while idle wakes the model (unless `[subagents] wake = false`); while it works, the
+                    // report goes in at its next step.
+                    if reported && wake && !app.busy {
+                        app.busy = true;
+                        app.turn_started = Some(std::time::Instant::now());
+                        let _ = agent_tx.send(ToAgent::Wake);
                     }
                 }
                 ToUi::Show(item) => app.items.push(item),
@@ -483,7 +522,11 @@ pub async fn run(base: Config, cfg: Config, spec: Spec, home: PathBuf, session: 
                     list_files_later(&ui_tx, &home, &workdir, &id);
                     cwd = workdir;
                 }
-                ToUi::Approve { command, why, reply } => app.approval = Some(Approval { command, why, reply }),
+                ToUi::Approve { command, why, reply } => {
+                    let a = Approval { command, why, reply };
+                    // One at a time; the rest wait their turn, none is dropped unanswered.
+                    if app.approval.is_some() { app.approvals.push_back(a) } else { app.approval = Some(a) }
+                }
             },
             _ = tick.tick() => app.spinner = app.spinner.wrapping_add(1),
         }
@@ -529,7 +572,7 @@ fn after_turn(app: &mut App, status: Status, agent_tx: &mpsc::UnboundedSender<To
     if app.turn_started.take().is_some_and(|t| t.elapsed() > Duration::from_secs(30)) {
         notify(&app.notify, status);
     }
-    let left: Vec<String> = std::mem::take(&mut *app.queued.lock().unwrap());
+    let left: Vec<String> = std::mem::take(&mut *app.queued.lock().unwrap()).into_iter().map(|q| q.text).collect();
     if left.is_empty() {
         return;
     }

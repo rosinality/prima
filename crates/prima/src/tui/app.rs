@@ -45,6 +45,8 @@ pub enum Op {
     RewindList,
     Rewind(usize),
     RenameSession { id: String, name: String },
+    /// To a subagent: `send` (the person's instruction), `pause`, `resume` or `stop`.
+    Agent { id: String, action: String, text: String },
     Login { provider: String, key: String },
     Logout(Option<String>),
     Theme(String),
@@ -56,6 +58,7 @@ pub enum PickKind {
     Sessions,
     Models,
     Rewind,
+    Agents,
 }
 
 /// Ctrl-F: what is looked for, whether it is still being typed, and which match (from the newest) is shown.
@@ -132,6 +135,8 @@ pub const COMMANDS: &[Command] = &[
     Command { name: "review", args: &[], help: "ask the model to review the uncommitted changes" },
     Command { name: "export", args: &[], help: "save this conversation as a web page" },
     Command { name: "mcp", args: &[], help: "your MCP servers; /mcp NAME lists one's tools" },
+    Command { name: "agents", args: &[], help: "the subagents: pick one to write to (Ctrl-P pause or resume, Ctrl-K stop)" },
+    Command { name: "agent", args: &[], help: "/agent ID MESSAGE gives a subagent more to do as your words; /agent ID pause|resume|stop" },
     Command { name: "rewind", args: &[], help: "go back to before one of your messages: conversation and files (also Esc Esc)" },
     Command { name: "theme", args: &["auto", "dark", "light"], help: "the shade behind your messages; set `theme` in config.toml to keep it" },
     Command { name: "vim", args: &[], help: "vim keys in the input, or the usual ones again (`editor_mode` in config.toml)" },
@@ -224,7 +229,11 @@ pub struct App {
     /// The background of the person's own messages: a shade just off the terminal's.
     pub user_bg: ratatui::style::Color,
     /// Messages sent while the model works, shared with the agent until it reads them.
-    pub queued: Arc<Mutex<Vec<String>>>,
+    pub queued: Arc<Mutex<Vec<prima_core::agent::Queued>>>,
+    /// Approvals waiting behind the one shown (subagents ask too).
+    pub approvals: std::collections::VecDeque<Approval>,
+    /// The session's subagents, as last reported.
+    pub subagents: Vec<prima_core::subagents::Info>,
     /// What was sent, oldest first; where ↑/↓ are in it, and what was being written before.
     pub sent: Vec<String>,
     pub hist: Option<usize>,
@@ -289,6 +298,8 @@ impl App {
             row_owner: Vec::new(),
             user_bg: ratatui::style::Color::Indexed(236),
             queued: Default::default(),
+            approvals: Default::default(),
+            subagents: Vec::new(),
             sent: Vec::new(),
             hist: None,
             draft: String::new(),
@@ -354,6 +365,8 @@ impl App {
             Event::Notice(n) => self.items.push(Item::Notice(n)),
             Event::Retry { wait_s, reason } => self.items.push(Item::Notice(format!("retrying in {wait_s:.0}s: {reason}"))),
             Event::Delivered(texts) => self.items.extend(texts.into_iter().map(Item::User)),
+            Event::Subagents(list) => self.subagents = list,
+            Event::Reported(id) => self.items.push(Item::Notice(format!("subagent {id} reported"))),
             Event::TurnEnd { status, reply } => {
                 self.busy = false;
                 match status {
@@ -480,10 +493,16 @@ impl App {
                 }
                 KeyCode::Char('c') if ctrl => {
                     let _ = a.reply.send(false);
+                    self.approval = self.approvals.pop_front();
                     return Action::Interrupt;
                 }
-                _ => self.approval = Some(a),
+                _ => {
+                    self.approval = Some(a);
+                    return Action::None;
+                }
             }
+            // The next one waiting, if any.
+            self.approval = self.approvals.pop_front();
             return Action::None;
         }
         if self.secret.is_some() {
@@ -551,6 +570,18 @@ impl App {
             KeyCode::Char('a') if ctrl && sessions => return Action::Op(Op::Resume { all: !p.all }),
             KeyCode::Char('d') if ctrl && sessions && n > 0 => return Action::Op(Op::Trash(p.rows[p.selected.min(n - 1)].id.clone())),
             KeyCode::Char('r') if ctrl && sessions && n > 0 => p.renaming = Some(String::new()),
+            KeyCode::Char('p') if ctrl && p.kind == PickKind::Agents && n > 0 => {
+                let row = &p.rows[p.selected.min(n - 1)];
+                let action = if row.detail.starts_with("working") || row.detail.starts_with("starting") { "pause" } else { "resume" };
+                let id = row.id.clone();
+                self.picker = None;
+                return Action::Op(Op::Agent { id, action: action.into(), text: String::new() });
+            }
+            KeyCode::Char('k') if ctrl && p.kind == PickKind::Agents && n > 0 => {
+                let id = p.rows[p.selected.min(n - 1)].id.clone();
+                self.picker = None;
+                return Action::Op(Op::Agent { id, action: "stop".into(), text: String::new() });
+            }
             KeyCode::Enter if n > 0 => {
                 let row = p.rows[p.selected.min(n - 1)].clone();
                 if !row.enabled {
@@ -560,6 +591,11 @@ impl App {
                 let kind = p.kind;
                 self.picker = None;
                 return match kind {
+                    PickKind::Agents => {
+                        // Write to it: the input is ready for the message.
+                        self.set_input(format!("/agent {} ", row.id));
+                        Action::None
+                    }
                     PickKind::Sessions => Action::Op(Op::Open(row.id)),
                     PickKind::Models => Action::Op(Op::Model(Some(row.id))),
                     PickKind::Rewind => Action::Op(Op::Rewind(row.id.parse().unwrap_or(0))),
@@ -787,7 +823,7 @@ impl App {
                 // Take back the last queued message before the model reads it.
                 let taken = self.queued.lock().unwrap().pop();
                 if let Some(t) = taken {
-                    self.set_input(t);
+                    self.set_input(t.text);
                     self.items.push(Item::Notice("taken back before the model read it".into()));
                 }
                 Action::None
@@ -1033,7 +1069,7 @@ impl App {
         self.sent.push(text.clone());
         if self.busy {
             // Given to the model at its next step.
-            self.queued.lock().unwrap().push(text);
+            self.queued.lock().unwrap().push(prima_core::agent::Queued { text, person: true });
             return Action::None;
         }
         self.scroll = 0;
@@ -1045,6 +1081,10 @@ impl App {
 }
 
 impl App {
+    pub fn subagents_working(&self) -> usize {
+        self.subagents.iter().filter(|a| a.state == "working" || a.state == "starting").count()
+    }
+
     /// The known command nearest to a mistyped one, if it is near.
     fn closest(&self, name: &str) -> Option<String> {
         fn dist(a: &str, b: &str) -> usize {
@@ -1127,6 +1167,10 @@ impl App {
                     self.items.push(Item::Error(format!("/{name} waits for the turn to end (Ctrl-C interrupts it)")));
                     return Action::None;
                 }
+                if name != "rename" && self.subagents_working() > 0 {
+                    self.items.push(Item::Error(format!("/{name} would end this session's subagents while they work; pause or stop them first (/agents)")));
+                    return Action::None;
+                }
                 match name {
                     "new" | "clear" => Action::Op(Op::New),
                     "fork" | "branch" => Action::Op(Op::Fork),
@@ -1140,6 +1184,41 @@ impl App {
                         Action::Op(Op::Rename(title.to_string()))
                     }
                 }
+            }
+            (Some("agents"), _) => {
+                if self.subagents.is_empty() {
+                    self.items.push(Item::Notice("no subagents in this session; the model starts them with `prima agent start`".into()));
+                    return Action::None;
+                }
+                let rows = self
+                    .subagents
+                    .iter()
+                    .map(|a| PickRow {
+                        id: a.id.clone(),
+                        name: format!("{} {}{}", a.id, a.agent.as_deref().map(|n| format!("({n}) ")).unwrap_or_default(), a.task),
+                        detail: format!("{} · ${:.2} · {}", a.state, a.cost_usd, a.activity),
+                        enabled: true,
+                    })
+                    .collect();
+                self.picker = Some(Picker::new(PickKind::Agents, rows));
+                Action::None
+            }
+            (Some("agent"), Some(id)) => {
+                let rest = cmd.split_whitespace().skip(2).collect::<Vec<_>>().join(" ");
+                let full = cmd.splitn(3, ' ').nth(2).unwrap_or("").trim().to_string();
+                let (action, text) = match rest.as_str() {
+                    "pause" | "resume" | "stop" => (rest.clone(), String::new()),
+                    "" => {
+                        self.items.push(Item::Error(format!("/agent {id} MESSAGE, or /agent {id} pause|resume|stop")));
+                        return Action::None;
+                    }
+                    _ => ("send".to_string(), full),
+                };
+                Action::Op(Op::Agent { id: id.to_string(), action, text })
+            }
+            (Some("agent"), None) => {
+                self.items.push(Item::Error("/agent ID MESSAGE, or /agent ID pause|resume|stop (/agents lists them)".into()));
+                Action::None
             }
             (Some("model"), None) => Action::Op(Op::ModelList),
             (Some("model"), arg) => Action::Op(Op::Model(arg.map(String::from))),
@@ -1460,7 +1539,7 @@ mod tests {
         // While the model works, Enter queues for its next step.
         typed(&mut a, "also this");
         assert_eq!(a.key(key(KeyCode::Enter)), Action::None);
-        assert_eq!(*a.queued.lock().unwrap(), ["also this"]);
+        assert_eq!(a.queued.lock().unwrap().iter().map(|q| q.text.as_str()).collect::<Vec<_>>(), ["also this"]);
         // ↑ on an empty input takes it back before the model reads it.
         a.key(key(KeyCode::Up));
         assert_eq!(a.input, "also this");
@@ -1642,5 +1721,48 @@ mod tests {
         typed(&mut a, "never mind");
         a.key(key(KeyCode::Enter));
         assert!(a.shared.is_empty());
+    }
+
+    fn sub(id: &str, state: &str) -> prima_core::subagents::Info {
+        prima_core::subagents::Info { id: id.into(), agent: None, task: format!("task {id}"), state: state.into(), activity: "$ cargo test".into(), cost_usd: 0.01 }
+    }
+
+    #[test]
+    fn subagents_take_instructions_and_approvals_queue() {
+        let mut a = App::new("m", Mode::Auto, "s");
+        a.subagents = vec![sub("a1", "working"), sub("a2", "idle")];
+        typed(&mut a, "/agent a1 also check the docs");
+        a.hide_suggestions = true;
+        assert_eq!(a.key(key(KeyCode::Enter)), Action::Op(Op::Agent { id: "a1".into(), action: "send".into(), text: "also check the docs".into() }));
+        typed(&mut a, "/agent a2 stop");
+        a.hide_suggestions = true;
+        assert_eq!(a.key(key(KeyCode::Enter)), Action::Op(Op::Agent { id: "a2".into(), action: "stop".into(), text: String::new() }));
+        // While one works, what would end it is refused.
+        typed(&mut a, "/new");
+        a.hide_suggestions = true;
+        assert_eq!(a.key(key(KeyCode::Enter)), Action::None);
+        assert!(matches!(a.items.last(), Some(Item::Error(e)) if e.contains("subagents")));
+        // The picker: Enter readies a message, Ctrl-P pauses a working one.
+        typed(&mut a, "/agents");
+        a.hide_suggestions = true;
+        a.key(key(KeyCode::Enter));
+        assert_eq!(a.key(ctrl('p')), Action::Op(Op::Agent { id: "a1".into(), action: "pause".into(), text: String::new() }));
+        typed(&mut a, "/agents");
+        a.hide_suggestions = true;
+        a.key(key(KeyCode::Enter));
+        a.key(key(KeyCode::Down));
+        a.key(key(KeyCode::Enter));
+        assert_eq!(a.input, "/agent a2 ");
+        // Two approvals at once: the second waits, and is shown when the first is answered.
+        let (t1, mut r1) = oneshot::channel();
+        let (t2, mut r2) = oneshot::channel();
+        a.approval = Some(Approval { command: "one".into(), why: "subagent a1".into(), reply: t1 });
+        a.approvals.push_back(Approval { command: "two".into(), why: "subagent a2".into(), reply: t2 });
+        a.key(key(KeyCode::Char('y')));
+        assert_eq!(r1.try_recv(), Ok(true));
+        assert_eq!(a.approval.as_ref().unwrap().command, "two");
+        a.key(key(KeyCode::Char('n')));
+        assert_eq!(r2.try_recv(), Ok(false));
+        assert!(a.approval.is_none());
     }
 }

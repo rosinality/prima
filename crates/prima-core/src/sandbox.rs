@@ -166,6 +166,77 @@ pub fn profile_text(kind: Profile, paths: &Paths, cfg: &SandboxConfig) -> String
 pub const SECCOMP_FD: i32 = 10;
 const SECCOMP_FD_STR: &str = "10";
 
+/// Where the sandbox's init (see [`init_main`]) writes the command's exit status for the host.
+pub const STATUS_FD: i32 = 13;
+/// The argument that makes the prima binary run as the sandbox's init.
+pub const INIT_ARG: &str = "__sandbox-init";
+
+static INIT: OnceLock<PathBuf> = OnceLock::new();
+
+/// The program that can run as the sandbox's init (the prima binary). Without one, a command on Linux takes
+/// whatever it left running down with it.
+pub fn set_init(exe: PathBuf) {
+    let _ = INIT.set(exe);
+}
+
+fn init_exe() -> Option<&'static Path> {
+    // Gone when the binary was rebuilt under a running prima: then the old way, without an init.
+    INIT.get().map(|p| p.as_path()).filter(|p| p.is_file())
+}
+
+/// Whether *argv* runs under the init, which reports the command's status on [`STATUS_FD`].
+pub fn has_init(argv: &[String]) -> bool {
+    argv.iter().any(|a| a == INIT_ARG)
+}
+
+/// PID 1 of a sandboxed command's PID namespace. When PID 1 ends, the kernel kills everything left in the
+/// namespace, so bwrap's own init, which ends with the command, took every job the command detached (`nohup … &`)
+/// with it. This one runs the command, writes its exit status to *status_fd* when it ends (the host's sign that
+/// the command is done), then reaps whatever the command left running (orphans come to PID 1) and ends when the
+/// namespace is empty. args: the status fd, then the program and its arguments.
+pub fn init_main(args: &[String]) -> ! {
+    let fd: i32 = args.first().and_then(|a| a.parse().ok()).unwrap_or(-1);
+    // SAFETY: fcntl on a descriptor number we were given; nothing the command starts gets the status pipe.
+    unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    let report = |code: i32| {
+        let line = format!("{code}\n");
+        // SAFETY: write and close on the status descriptor, once.
+        unsafe {
+            libc::write(fd, line.as_ptr().cast(), line.len());
+            libc::close(fd);
+        }
+    };
+    let Some(prog) = args.get(1) else {
+        report(127);
+        std::process::exit(127)
+    };
+    let pid = match std::process::Command::new(prog).args(&args[2..]).spawn() {
+        Ok(c) => c.id() as i32,
+        Err(e) => {
+            eprintln!("prima: cannot run {prog}: {e}");
+            report(127);
+            std::process::exit(127)
+        }
+    };
+    let mut code = 1;
+    loop {
+        let mut st = 0;
+        // SAFETY: waitpid with a status out-pointer.
+        let r = unsafe { libc::waitpid(-1, &mut st, 0) };
+        if r < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            break; // ECHILD: nothing left
+        }
+        if r == pid {
+            code = if libc::WIFEXITED(st) { libc::WEXITSTATUS(st) } else { 128 + libc::WTERMSIG(st) };
+            report(code);
+        }
+    }
+    std::process::exit(code)
+}
+
 /// A classic BPF seccomp program for the Contained profile: `socket(AF_UNIX, …)` and `io_uring_setup` (which can
 /// open sockets out of seccomp's sight) fail with EPERM; system calls of another ABI (x32, 32-bit compat, where
 /// `socketcall` would go round the check) fail too; everything else is allowed. `None` on an architecture prima
@@ -329,7 +400,13 @@ pub fn argv(kind: Profile, paths: &Paths, cfg: &SandboxConfig, command: &str) ->
             v.push(bwrap_path().to_string());
             // SAFETY: getuid has no preconditions.
             v.extend(bwrap_args(kind, paths, cfg, unsafe { libc::getuid() }));
-            v.push("--".into());
+            match init_exe() {
+                Some(init) => {
+                    // Our init as PID 1, so that what the command leaves running lives on (see init_main).
+                    v.extend(["--as-pid-1".into(), "--".into(), init.display().to_string(), INIT_ARG.into(), STATUS_FD.to_string()]);
+                }
+                None => v.push("--".into()),
+            }
         }
     }
     v.extend([bash.to_string(), "-lc".to_string(), command.to_string()]);

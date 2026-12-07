@@ -77,7 +77,7 @@ pub struct Run<'a> {
     pub max_chars: usize,
     pub session_dir: &'a Path,
     /// Answers the command's requests to prima itself (a subagent), on an inherited pair of pipes.
-    pub broker: Option<&'a dyn crate::broker::Broker>,
+    pub broker: Option<std::sync::Arc<dyn crate::broker::Broker>>,
 }
 
 pub async fn run(r: Run<'_>, cancel: &CancellationToken) -> Result<Outcome> {
@@ -107,10 +107,16 @@ pub async fn run(r: Run<'_>, cancel: &CancellationToken) -> Result<Outcome> {
     } else {
         None
     };
-    let pipes = match r.broker {
+    let pipes = match &r.broker {
         Some(_) => Some(crate::broker::Pipes::new()?),
         None => None,
     };
+    // Under the sandbox's init (Linux) the command's end is reported on a pipe: the sandbox itself lives on while
+    // anything the command left running does.
+    let status = if sandbox::has_init(&argv) { Some(crate::broker::pipe()?) } else { None };
+    if let Some((_, w)) = &status {
+        moves.push((std::os::fd::AsRawFd::as_raw_fd(w), sandbox::STATUS_FD));
+    }
     if let Some(p) = &pipes {
         use std::os::fd::AsRawFd;
         moves.push((p.child_requests.as_raw_fd(), crate::broker::REQUEST_FD));
@@ -145,31 +151,56 @@ pub async fn run(r: Run<'_>, cancel: &CancellationToken) -> Result<Outcome> {
     let pid = child.id();
     // The child has its copies; with ours closed, the request pipe ends when the command's processes are gone.
     let host_ends = pipes.map(|p| (p.host_requests, p.host_replies));
+    let status = match status {
+        Some((r, _w)) => Some(tokio::net::unix::pipe::Receiver::from_owned_fd(r)?),
+        None => None,
+    };
+    let reported = async move {
+        use tokio::io::AsyncBufReadExt;
+        let mut line = String::new();
+        if let Some(rx) = status {
+            let _ = tokio::io::BufReader::new(rx).read_line(&mut line).await;
+        }
+        match line.trim().parse::<i32>() {
+            Ok(code) => code,
+            // No init, or it ended without a word: the sandbox's own exit says it.
+            Err(_) => std::future::pending().await,
+        }
+    };
+    tokio::pin!(reported);
     let kill_group = || {
         if let Some(pid) = pid {
             // SAFETY: killpg with a pid we spawned as its own group leader.
             unsafe { libc::killpg(pid as i32, libc::SIGKILL) };
         }
     };
-    // The broker is served while the command runs, and dropped (with a subagent it started) when it ends.
-    let serve = async {
-        match (r.broker, host_ends) {
-            (Some(b), Some((rq, rp))) => crate::broker::serve(b, rq, rp).await,
-            _ => std::future::pending().await,
-        }
+    // The broker is served while the command runs, and after it, for as long as a process it left running holds
+    // the channel (a `prima -p` started with `nohup … &`). A command that is killed takes those processes, and with
+    // them the channel, along.
+    let serving = match (r.broker.clone(), host_ends) {
+        (Some(b), Some((rq, rp))) => Some(tokio::spawn(async move { crate::broker::serve(b.as_ref(), rq, rp).await })),
+        _ => None,
     };
-    tokio::pin!(serve);
     let deadline = tokio::time::sleep(Duration::from_secs(r.timeout_s));
     tokio::pin!(deadline);
-    let mut serving = true;
-    let (exit_code, killed, cancelled) = loop {
-        tokio::select! {
-            status = child.wait() => break (status?.code(), false, false),
-            _ = &mut deadline => { kill_group(); let _ = child.wait().await; break (None, true, false) }
-            _ = cancel.cancelled() => { kill_group(); let _ = child.wait().await; break (None, false, true) }
-            _ = &mut serve, if serving => serving = false,
-        }
+    let mut done = false;
+    let (exit_code, killed, cancelled) = tokio::select! {
+        status = child.wait() => (status?.code(), false, false),
+        code = &mut reported => { done = true; (Some(code), false, false) }
+        _ = &mut deadline => { kill_group(); let _ = child.wait().await; (None, true, false) }
+        _ = cancel.cancelled() => { kill_group(); let _ = child.wait().await; (None, false, true) }
     };
+    if (killed || cancelled)
+        && let Some(s) = &serving
+    {
+        s.abort();
+    }
+    if done {
+        // The command ended; what it left running goes on in the sandbox until it ends too (or prima does).
+        tokio::spawn(async move {
+            let _ = child.wait().await;
+        });
+    }
     let bytes = std::fs::read(&r.output_file).unwrap_or_default();
     let text = String::from_utf8_lossy(&bytes);
     Ok(Outcome {
@@ -249,7 +280,7 @@ mod tests {
                 max_chars: 10_000,
                 session_dir: d.path(),
                 secret_envs: &[],
-                broker: Some(&Echo),
+                broker: Some(std::sync::Arc::new(Echo)),
             };
             let o = run(r, &CancellationToken::new()).await.unwrap();
             assert_eq!(o.exit_code, Some(0), "{profile:?}: {}", o.shown);

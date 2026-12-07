@@ -64,7 +64,7 @@ pub enum Decision {
     Refuse { reason: String },
 }
 
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Counters {
     pub in_a_row: u32,
     pub in_all: u32,

@@ -274,21 +274,53 @@ reviewed. Listing a server's tools is allowed without review.
 
 ## Subagents
 
-`prima -p 'TASK'` inside a command hands the task to a fresh agent and prints its final reply; the first message
-tells the model so. A command cannot run it itself (it has no API key, and in the sandbox no network), so it asks
-the prima running it, over a pair of pipes that exist only while the command runs. That prima starts the subagent:
+A subagent is another prima with its own context, working in this session's folder (or below it) on a task the
+model hands it. A command cannot start one itself (it has no API key, and in the sandbox no network), so it asks
+the prima running it, over a pair of pipes that exist only while the command runs. The first message tells the
+model how:
 
-- in the same mode, provider and model, with the same rules, in this session's working directory or below;
-- with its own sandbox and gate; its classifier sees your messages from this session as yours, and its task as
-  written by an agent, which authorises nothing on its own;
-- refusing every command outside the sandbox when this session is in ask mode or auto mode is paused (it has
-  nobody to ask);
-- at most two levels deep, within what is left of `max_cost_usd`; what it spends is added to this session's meter.
+```sh
+prima -p 'TASK'                      # wait for it, and print its reply (-p A -p B: several at once)
+prima agent start 'TASK'             # in the background: prints its id (a1, a2, …) at once
+prima agent send a1 'more to do'     # at its next step while it works; else a new turn, waking it
+prima agent pause a1                 # stop its turn (and its command); it waits, keeping its conversation
+prima agent resume a1 ['MESSAGE']    # go on
+prima agent stop a1                  # end it
+prima agent list                     # what each is doing, and has spent
+prima agent wait [a1 …]              # wait for them, and print their replies
+```
 
-`prima -p 'A' -p 'B'` in one command starts several at once (up to 8), each judged and recorded as if alone
-(`prima -p "A"`), each with an equal share of what is left of the budget; the replies come back one after another
-under headings. Separate `prima -p` calls in one command are answered one at a time. A subagent cannot ask you
-anything: it runs headless, has no undo, and its sessions are left out of `-c` and `/resume`.
+A background subagent reports when its turn ends: the report goes to the model at its next step, or, when the
+session is idle, wakes it with a turn of its own (`[subagents] wake = false` keeps reports for your next message;
+`max_turns`, `max_cost_usd` and Ctrl-C hold as for any turn). A headless run (`prima -p`) waits for its
+subagents before it ends. If the command running a `prima -p` ends first (its timeout), the subagent goes on in
+the background and reports, so its work is not lost. The channel to prima lasts as long as the command, or as
+long as a process it left running holds it: on macOS `nohup prima -p '…' > log &` works, and several such
+`prima -p` run at once. On Linux too: the sandbox's process namespace has prima's own init as its first process,
+which tells prima when the command is done and keeps the namespace (and what the command left running) alive until
+the last of those ends; they end with prima at the latest. The first
+message leads with `prima agent start` for background and parallel work and keeps `prima -p` for a quick task
+whose answer the command needs; a `prima -p` that outlives its command comes with a note saying so.
+
+In the terminal, the session's subagents show under the input, one line each: what it is doing, its state and
+what it has spent. `/agents` lists them (Enter writes to one, Ctrl-P pauses or resumes, Ctrl-K stops), and
+`/agent a1 MESSAGE` gives one more to do as your words (`/agent a1 pause|resume|stop`). While one works, `/undo`,
+`/rewind`, `/new`, `/fork` and `/resume` wait: they would change the folder under it, or end it. A subagent's
+session is kept: after prima restarts, sending it a message wakes it again.
+
+Each subagent runs (as `prima acp`, outside the sandbox, since it needs the key and the network) with its own
+sandbox and gate, in this session's mode and with its rules, and:
+
+- its classifier sees your messages from this session as yours, and the model's instructions as the parent
+  agent's, which authorise nothing on their own; only what you type to it in the interface is yours, and its
+  reports are never your words;
+- when a command of its needs a person (ask mode, or auto mode paused), you are asked, with the subagent named;
+  with nobody to ask (a headless run), it is refused;
+- a pause, or a switch to ask mode, reaches a working subagent before its next command;
+- at most two levels deep, at most 16 kept per session; each may spend at most half of what is left of
+  `max_cost_usd` after what the working ones may still spend (so the next has room too), and what it spends is
+  added to this session's meter;
+- a deny rule for subagents (`prima -p *`, `prima agent *`) holds for every form.
 
 ### Named agents
 

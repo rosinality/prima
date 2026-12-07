@@ -87,6 +87,14 @@ impl prima_core::gate::Approver for AcpApprover {
 struct Live {
     agent: Arc<tokio::sync::Mutex<RealAgent>>,
     cancel: Arc<Mutex<CancellationToken>>,
+    /// Reached without waiting for a running turn: messages for its next step, and a parent's limits.
+    inbox: Arc<Mutex<Vec<prima_core::agent::Queued>>>,
+    limits: Arc<Mutex<Option<prima_core::agent::ExternalLimits>>>,
+}
+
+/// Whether this process is a subagent of another prima (which alone writes to its stdin).
+fn is_subagent() -> bool {
+    std::env::var_os("PRIMA_PARENT_LEDGER").is_some()
 }
 
 fn first_line(s: &str) -> String {
@@ -139,7 +147,8 @@ fn update_for(e: &Event, current: &Mutex<String>) -> Option<Value> {
             "status": if *ok { "completed" } else { "failed" },
             "content": [{"type": "content", "content": {"type": "text", "text": result}}],
         }),
-        Event::Meter(_) | Event::TurnEnd { .. } => return None,
+        Event::Reported(id) => text("agent_thought_chunk", &format!("[prima] subagent {id} reported; its report goes with the next message\n")),
+        Event::Meter(_) | Event::TurnEnd { .. } | Event::Subagents(_) => return None,
     })
 }
 
@@ -233,6 +242,20 @@ impl Server {
         });
     }
 
+    /// Stop every running turn and wait (at most five seconds) for them to end.
+    pub async fn shutdown(&self) {
+        let lives: Vec<Arc<Live>> = self.sessions.lock().unwrap().values().cloned().collect();
+        for l in &lives {
+            l.cancel.lock().unwrap().cancel();
+        }
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            for l in &lives {
+                let _ = l.agent.lock().await;
+            }
+        })
+        .await;
+    }
+
     pub fn parse_error(&self, e: &serde_json::Error) {
         self.out.send(json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": format!("parse error: {e}")}}));
     }
@@ -251,15 +274,21 @@ pub async fn run(base: Config, cli_provider: Option<String>, cli_model: Option<S
     });
     let server = Server::new(tx, base, cli_provider, cli_model, home);
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
-    while let Some(line) = lines.next_line().await? {
-        if line.trim().is_empty() {
-            continue;
-        }
-        match serde_json::from_str::<Value>(&line) {
-            Ok(v) => server.incoming(v),
-            Err(e) => server.parse_error(&e),
+    loop {
+        tokio::select! {
+            line = lines.next_line() => match line? {
+                Some(line) if line.trim().is_empty() => {}
+                Some(line) => match serde_json::from_str::<Value>(&line) {
+                    Ok(v) => server.incoming(v),
+                    Err(e) => server.parse_error(&e),
+                },
+                None => break,
+            },
+            _ = tokio::signal::ctrl_c() => break,
         }
     }
+    // The client is gone (or asked to stop): stop every turn, and with it every command, before leaving.
+    server.shutdown().await;
     Ok(())
 }
 
@@ -316,7 +345,31 @@ async fn handle(method: &str, params: Value, server: &Server) -> Reply {
                     o.notify(&sid, u);
                 }
             });
-            let agent = crate::build_agent(cfg, &spec, home.to_path_buf(), session, cwd, &key, approver, events).map_err(internal)?;
+            // A subagent's session: only its own parent's, and set up as the `prima -p` path sets one up.
+            let parent = std::env::var("PRIMA_PARENT_SESSION").unwrap_or_default();
+            if is_subagent() {
+                let mark = session.state_dir().join("parent");
+                if method == "session/load" {
+                    if std::fs::read_to_string(&mark).ok().as_deref() != Some(parent.as_str()) {
+                        return Err((-32002, "that session is not a subagent of this session".into()));
+                    }
+                } else {
+                    std::fs::write(&mark, &parent).map_err(|e| internal(e.into()))?;
+                }
+            }
+            let mut agent = crate::build_agent(cfg, &spec, home.to_path_buf(), session, cwd, &key, approver, events).map_err(internal)?;
+            if let Some(parent_ledger) = std::env::var_os("PRIMA_PARENT_LEDGER") {
+                let refuse = std::env::var("PRIMA_SUBAGENT_NO_ESCALATE").ok().filter(|r| !r.is_empty());
+                let counters = std::env::var("PRIMA_PARENT_COUNTERS").ok().and_then(|c| serde_json::from_str(&c).ok());
+                agent.make_subagent(Path::new(&parent_ledger), refuse, counters).map_err(internal)?;
+                if std::env::var_os("PRIMA_SUBAGENT_PERSON").is_some() {
+                    agent.set_refuse_when_paused(false);
+                }
+                if let Ok(name) = std::env::var("PRIMA_AGENT") {
+                    let def = prima_core::skills::agent(home, &name).ok_or((-32602, format!("there is no agent `{name}`")))?;
+                    agent.apply_definition(def);
+                }
+            }
             let mode = agent.mode();
             if method == "session/load" {
                 replay(out, &id, &agent.shown());
@@ -325,7 +378,11 @@ async fn handle(method: &str, params: Value, server: &Server) -> Reply {
                 out.notify(&id, json!({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text",
                     "text": "[prima] MCP servers from the editor are not used; prima reaches yours (prima mcp add) through commands\n"}}));
             }
-            sessions.lock().unwrap().insert(id.clone(), Arc::new(Live { agent: Arc::new(tokio::sync::Mutex::new(agent)), cancel: Default::default() }));
+            let (inbox, limits) = (agent.inbox(), agent.limits_handle());
+            sessions
+                .lock()
+                .unwrap()
+                .insert(id.clone(), Arc::new(Live { agent: Arc::new(tokio::sync::Mutex::new(agent)), cancel: Default::default(), inbox, limits }));
             Ok(if method == "session/new" { json!({"sessionId": id, "modes": modes(mode)}) } else { json!({"modes": modes(mode)}) })
         }
         "session/prompt" => {
@@ -339,11 +396,25 @@ async fn handle(method: &str, params: Value, server: &Server) -> Reply {
                 c.clone()
             };
             let mut agent = l.agent.try_lock().map_err(|_| (-32603, "a prompt is already running in this session".to_string()))?;
-            let (status, reply) = agent.submit_with(&text, &attached, &token).await.map_err(internal)?;
+            // In a subagent, a prompt is the parent agent's unless its parent says the person typed it.
+            let person = !is_subagent() || params["_meta"]["prima/from"] == "person";
+            let blocks_before = agent.counters().in_all;
+            let (mut status, mut reply) = agent.submit_from(&text, &attached, person, &token).await.map_err(internal)?;
+            // Anything queued as the turn ended is not left unread.
+            while status == Status::Done {
+                match agent.continue_queued(&token).await.map_err(internal)? {
+                    Some((s, r)) => (status, reply) = (s, r),
+                    None => break,
+                }
+            }
             if matches!(status, Status::Error | Status::ContextFull) {
                 out.notify(id, json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": format!("\n\n[prima stopped: {reply}]")}}));
             }
-            Ok(json!({"stopReason": stop_reason(status)}))
+            let t = &agent.meter.totals;
+            Ok(json!({"stopReason": stop_reason(status), "_meta": {
+                "prima/reply": reply, "prima/costUsd": t.cost_usd,
+                "prima/blocks": agent.counters().in_all.saturating_sub(blocks_before),
+            }}))
         }
         "session/cancel" => {
             let id = params["sessionId"].as_str().unwrap_or_default();
@@ -367,6 +438,32 @@ async fn handle(method: &str, params: Value, server: &Server) -> Reply {
             // While a turn runs, the switch waits for it to end.
             l.agent.lock().await.set_mode(mode);
             Ok(json!({}))
+        }
+        // prima's own: a message for the session's next step (a parent's instruction, in a subagent).
+        "_prima/queue" => {
+            let l = live(params["sessionId"].as_str().unwrap_or_default())?;
+            let text = params["text"].as_str().unwrap_or_default().to_string();
+            let person = !is_subagent() || params["from"] == "person";
+            l.inbox.lock().unwrap().push(prima_core::agent::Queued { text, person });
+            Ok(Value::Null)
+        }
+        // A parent's limits, taken up before the subagent's next command.
+        "_prima/limits" if is_subagent() => {
+            let l = live(params["sessionId"].as_str().unwrap_or_default())?;
+            let mode = match params["mode"].as_str() {
+                Some("auto") => Some(Mode::Auto),
+                Some("ask") => Some(Mode::Ask),
+                Some("yolo") => Some(Mode::Yolo),
+                _ => None,
+            };
+            *l.limits.lock().unwrap() = Some(prima_core::agent::ExternalLimits {
+                mode,
+                refuse: params["refuse"].as_str().map(String::from),
+                paused: params["paused"].as_bool().unwrap_or(false),
+                person: params["person"].as_bool().unwrap_or(false),
+                counters: serde_json::from_value(params["counters"].clone()).ok(),
+            });
+            Ok(Value::Null)
         }
         // prima's own, for the web page: the person's sessions, most recent first.
         "_prima/sessions" => Ok(json!({"sessions": Session::list(home, None).into_iter().take(200).map(|i| json!({

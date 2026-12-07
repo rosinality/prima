@@ -172,8 +172,42 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     let input_chars: Vec<char> = app.input.chars().collect();
     let ranges = breaks(&app.input, text_width);
     let input_rows = ranges.len().clamp(1, 8);
-    let [body, input, status] =
-        Layout::vertical([Constraint::Min(3), Constraint::Length(input_rows as u16 + 2), Constraint::Length(1)]).areas(area);
+    // The subagents, below the input: one row each, at most four (and a count of the rest).
+    let shown_agents = app.subagents.len().min(4) + usize::from(app.subagents.len() > 4);
+    let [body, input, agents, status] = Layout::vertical([
+        Constraint::Min(3),
+        Constraint::Length(input_rows as u16 + 2),
+        Constraint::Length(shown_agents as u16),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+    if shown_agents > 0 {
+        let mut rows: Vec<Line> = app
+            .subagents
+            .iter()
+            .take(4)
+            .map(|a| {
+                let (mark, color) = match a.state.as_str() {
+                    "working" | "starting" => (SPIN[app.spinner % 4], Color::Cyan),
+                    "paused" => ("‖", Color::Yellow),
+                    "idle" => ("✓", Color::Green),
+                    s if s.starts_with("failed") => ("✗", Color::Red),
+                    _ => ("·", Color::DarkGray),
+                };
+                let who = a.agent.as_deref().map(|n| format!(" {n}")).unwrap_or_default();
+                let task: String = a.task.chars().take(40).collect();
+                Line::from(vec![
+                    Span::styled(format!(" {mark} {}{who} ", a.id), Style::default().fg(color).add_modifier(Modifier::BOLD)),
+                    Span::raw(format!("{task} ")),
+                    Span::styled(format!("· {} · ${:.2} · {}", a.state, a.cost_usd, a.activity), Style::default().fg(Color::DarkGray)),
+                ])
+            })
+            .collect();
+        if app.subagents.len() > 4 {
+            rows.push(Line::styled(format!("   … {} more (/agents)", app.subagents.len() - 4), Style::default().fg(Color::DarkGray)));
+        }
+        f.render_widget(Paragraph::new(rows), agents);
+    }
 
     let (mut lines, owners, starts) = conversation(app, body.width as usize);
     let height = body.height as usize;
@@ -253,7 +287,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         f.render_widget(Paragraph::new(line), inner);
     }
     // Messages waiting for the model's next step, just above the input.
-    let queued: Vec<String> = app.queued.lock().unwrap().clone();
+    let queued: Vec<String> = app.queued.lock().unwrap().iter().map(|q| q.text.clone()).collect();
     if !queued.is_empty() {
         let n = (queued.len() as u16).min(body.height.saturating_sub(1).max(1));
         let r = Rect { x: body.x, y: body.y + body.height - n, width: body.width, height: n };
@@ -340,12 +374,14 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             (PickKind::Sessions, false) => " sessions in this folder ",
             (PickKind::Models, _) => " models (or /model NAME for another) ",
             (PickKind::Rewind, _) => " rewind to before which message? (conversation and files) ",
+            (PickKind::Agents, _) => " subagents ",
         };
         let help = match (p.kind, &p.renaming) {
             (_, Some(name)) => format!(" new name: {name}▏ Enter saves · Esc cancels "),
             (PickKind::Sessions, None) => " Enter open · Ctrl-A all folders · Ctrl-R rename · Ctrl-D to the trash · Esc close ".to_string(),
             (PickKind::Models, None) => " Enter switch · Esc close ".to_string(),
             (PickKind::Rewind, None) => " Enter rewinds, and puts the message back in the input · Esc close ".to_string(),
+            (PickKind::Agents, None) => " Enter write to it · Ctrl-P pause or resume · Ctrl-K stop · Esc close ".to_string(),
         };
         let mut rows: Vec<Line> = Vec::new();
         if p.rows.is_empty() {
@@ -554,7 +590,7 @@ mod tests {
     fn queued_messages_show_above_the_input() {
         let mut app = App::new("m", Mode::Auto, "s");
         app.busy = true;
-        app.queued.lock().unwrap().push("also fix the docs".into());
+        app.queued.lock().unwrap().push(prima_core::agent::Queued { text: "also fix the docs".into(), person: true });
         let mut t = Terminal::new(TestBackend::new(60, 12)).unwrap();
         t.draw(|f| draw(f, &mut app)).unwrap();
         let buf = t.backend().buffer().clone();
@@ -594,5 +630,28 @@ mod tests {
         t.draw(|f| draw(f, &mut app)).unwrap();
         // The last message cannot reach the top: the view ends at the bottom.
         assert!(screen(&t).contains("second question") && app.scroll == 0, "{}", screen(&t));
+    }
+
+    #[test]
+    fn subagents_show_below_the_input() {
+        let mut app = App::new("m", Mode::Auto, "s");
+        let info = |id: &str, state: &str| prima_core::subagents::Info {
+            id: id.into(), agent: Some("reviewer".into()), task: "review the diff".into(), state: state.into(), activity: "$ git diff".into(), cost_usd: 0.12,
+        };
+        app.subagents = (1..=6).map(|i| info(&format!("a{i}"), if i == 1 { "working" } else { "idle" })).collect();
+        let mut t = Terminal::new(TestBackend::new(100, 16)).unwrap();
+        t.draw(|f| draw(f, &mut app)).unwrap();
+        let buf = t.backend().buffer().clone();
+        let row = |y: u16| (0..100).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>();
+        let rules: Vec<u16> = (0..16).filter(|&y| row(y).starts_with("────")).collect();
+        let below = rules[1] + 1;
+        assert!(row(below).contains("a1 reviewer") && row(below).contains("working · $0.12 · $ git diff"), "{:?}", row(below));
+        assert!(row(below + 4).contains("… 2 more (/agents)"), "{:?}", row(below + 4));
+        // None: nothing drawn, the status line right under the input.
+        app.subagents.clear();
+        t.draw(|f| draw(f, &mut app)).unwrap();
+        let buf = t.backend().buffer().clone();
+        let row = |y: u16| (0..100).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>();
+        assert!(row(15).contains("auto") && row(14).starts_with("────"));
     }
 }

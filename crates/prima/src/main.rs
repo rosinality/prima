@@ -67,6 +67,33 @@ enum ModeArg {
 }
 
 #[derive(Subcommand)]
+enum AgentCommand {
+    /// Start a subagent on TASK; it works in the background and reports when it is done. Prints its id.
+    Start {
+        task: String,
+        /// Run as the agent defined in $PRIMA_HOME/agents/NAME.md.
+        #[arg(long, value_name = "NAME")]
+        agent: Option<String>,
+    },
+    /// Give a subagent more to do: at its next step if it is working, else as a new turn (waking it).
+    Send { id: String, text: String },
+    /// Stop a subagent's turn; it waits, keeping its conversation.
+    Pause { id: String },
+    /// Let a paused subagent go on (with TEXT as its next instruction, if given).
+    Resume { id: String, text: Option<String> },
+    /// End a subagent and any command it runs.
+    Stop { id: String },
+    /// The subagents of this session, with what each is doing.
+    List,
+    /// Wait until the given subagents (all, if none) are not working, and print their replies.
+    Wait {
+        ids: Vec<String>,
+        #[arg(long, value_name = "SECONDS")]
+        timeout: Option<u64>,
+    },
+}
+
+#[derive(Subcommand)]
 enum Command {
     /// Save an API key (read from stdin) to $PRIMA_HOME/auth.json.
     Login {
@@ -80,6 +107,12 @@ enum Command {
     Skills,
     /// Speak the Agent Client Protocol on stdin/stdout, for editors (Zed and others) to run prima as their agent.
     Acp,
+    /// Subagents that work in the background (from a command prima runs): start, send, pause, resume, stop, list,
+    /// wait.
+    Agent {
+        #[command(subcommand)]
+        action: AgentCommand,
+    },
     /// prima in a browser, served on 127.0.0.1 with a private address.
     Web {
         /// The port (default: any free one).
@@ -97,6 +130,13 @@ enum Command {
 }
 
 fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some(prima_core::sandbox::INIT_ARG) {
+        prima_core::sandbox::init_main(&args[2..]);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        prima_core::sandbox::set_init(exe);
+    }
     let mut cli = Cli::parse();
     let home = config::home();
     // `-p -`: the task is read from stdin, once, before anything else may want it.
@@ -116,28 +156,8 @@ fn main() -> Result<()> {
         && cli.resume.is_none()
     {
         let cwd = std::env::current_dir()?;
-        let req = if cli.print.len() == 1 {
-            serde_json::json!({"op": "subagent", "task": cli.print[0], "cwd": cwd, "agent": cli.agent})
-        } else {
-            serde_json::json!({"op": "subagents", "tasks": cli.print, "cwd": cwd, "agent": cli.agent})
-        };
-        if let Some(answer) = prima_core::broker::request(&req) {
-            let a = answer.context("asking prima for a subagent")?;
-            if let Some(results) = a["results"].as_array() {
-                // One section per task, in the order given.
-                for (i, r) in results.iter().enumerate() {
-                    println!("=== subagent {} of {} ({}) ===", i + 1, results.len(), r["status"].as_str().unwrap_or("error"));
-                    println!("{}\n", r["reply"].as_str().unwrap_or_default());
-                }
-                std::process::exit(if a["status"] == "done" { 0 } else { 1 });
-            }
-            let reply = a["reply"].as_str().unwrap_or_default();
-            if a["status"] == "done" {
-                println!("{reply}");
-                return Ok(());
-            }
-            eprintln!("subagent {}: {reply}", a["status"].as_str().unwrap_or("error"));
-            std::process::exit(1);
+        if std::env::var_os("PRIMA_BROKER").is_some() {
+            return subagent_client(&cli.print, cli.agent.as_deref(), &cwd);
         }
     }
     if cli.print.len() > 1 {
@@ -145,6 +165,52 @@ fn main() -> Result<()> {
     }
     match cli.command {
         Some(Command::Login { provider }) => return login(&home, &provider),
+        Some(Command::Agent { action }) => {
+            let cwd = std::env::current_dir()?;
+            let mut req = serde_json::json!({"op": "agent", "cwd": cwd});
+            match action {
+                AgentCommand::Start { task, agent } => {
+                    req["action"] = "start".into();
+                    req["text"] = task.into();
+                    req["agent"] = serde_json::json!(agent);
+                }
+                AgentCommand::Send { id, text } => {
+                    req["action"] = "send".into();
+                    req["id"] = id.into();
+                    req["text"] = text.into();
+                }
+                AgentCommand::Pause { id } => {
+                    req["action"] = "pause".into();
+                    req["id"] = id.into();
+                }
+                AgentCommand::Resume { id, text } => {
+                    req["action"] = "resume".into();
+                    req["id"] = id.into();
+                    req["text"] = text.unwrap_or_default().into();
+                }
+                AgentCommand::Stop { id } => {
+                    req["action"] = "stop".into();
+                    req["id"] = id.into();
+                }
+                AgentCommand::List => req["action"] = "list".into(),
+                AgentCommand::Wait { ids, timeout } => {
+                    req["action"] = "wait".into();
+                    req["ids"] = serde_json::json!(ids);
+                    req["timeout_s"] = serde_json::json!(timeout);
+                }
+            }
+            let Some(answer) = prima_core::broker::request(&req) else {
+                bail!("`prima agent` works inside a command a prima session runs");
+            };
+            let a = answer.context("asking prima")?;
+            let reply = a["reply"].as_str().unwrap_or_default();
+            if a["status"] == "done" {
+                println!("{reply}");
+                return Ok(());
+            }
+            eprintln!("prima agent: {reply}");
+            std::process::exit(1);
+        }
         Some(Command::Web { port, open }) => {
             let mode = cli.mode.map(|m| match m {
                 ModeArg::Auto => Mode::Auto,
@@ -325,6 +391,79 @@ pub fn build_agent(
     };
     let model = provider::build(spec, key);
     Agent::new(cfg, home, session, cwd, model, classifier, approver, events)
+}
+
+/// `prima -p TASK …` inside a command prima runs: start each task as a subagent, then wait for them in short
+/// requests (so that several `prima -p`, detached ones too, run at once), and print the replies.
+fn subagent_client(tasks: &[String], agent: Option<&str>, cwd: &std::path::Path) -> Result<()> {
+    let ask = |req: serde_json::Value| -> Result<serde_json::Value> {
+        match prima_core::broker::request(&req) {
+            None => bail!("this command has no channel to prima"),
+            Some(Ok(v)) => Ok(v),
+            Some(Err(e)) => bail!(
+                "prima stopped answering ({e}): the command that started this ended, and nothing it left running holds the channel. \
+                 For a subagent that outlives its command, use `prima agent start 'TASK'`; it reports when it is done"
+            ),
+        }
+    };
+    let mut ids: Vec<Option<String>> = Vec::new();
+    let mut refused: Vec<Option<String>> = Vec::new();
+    for t in tasks {
+        let a = ask(serde_json::json!({"op": "agent", "action": "start", "via": "print", "text": t, "agent": agent, "cwd": cwd}))?;
+        match a["id"].as_str() {
+            Some(id) => {
+                ids.push(Some(id.to_string()));
+                refused.push(None);
+            }
+            None => {
+                ids.push(None);
+                refused.push(Some(a["reply"].as_str().unwrap_or("refused").to_string()));
+            }
+        }
+    }
+    let live: Vec<String> = ids.iter().flatten().cloned().collect();
+    let results = loop {
+        if live.is_empty() {
+            break vec![];
+        }
+        let a = ask(serde_json::json!({"op": "agent", "action": "wait", "ids": live, "timeout_s": 2}))?;
+        let results = a["results"].as_array().cloned().unwrap_or_default();
+        if !results.iter().any(|r| r["status"] == "working" || r["status"] == "starting") {
+            break results;
+        }
+    };
+    let outcome = |i: usize| -> (String, String) {
+        match (&ids[i], &refused[i]) {
+            (_, Some(why)) => ("refused".into(), why.clone()),
+            (Some(id), None) => {
+                let r = results.iter().find(|r| r["id"] == id.as_str()).cloned().unwrap_or_default();
+                let status = match r["status"].as_str() {
+                    Some("idle") => "done".to_string(),
+                    Some(s) => s.to_string(),
+                    None => "error".into(),
+                };
+                (status, r["reply"].as_str().unwrap_or_default().to_string())
+            }
+            (None, None) => ("error".into(), String::new()),
+        }
+    };
+    if tasks.len() == 1 {
+        let (status, reply) = outcome(0);
+        if status == "done" {
+            println!("{reply}");
+            return Ok(());
+        }
+        eprintln!("subagent {status}: {reply}");
+        std::process::exit(1);
+    }
+    let mut all = true;
+    for i in 0..tasks.len() {
+        let (status, reply) = outcome(i);
+        all &= status == "done";
+        println!("=== subagent {} of {} ({status}) ===", i + 1, tasks.len());
+        println!("{reply}\n");
+    }
+    std::process::exit(if all { 0 } else { 1 });
 }
 
 fn login(home: &std::path::Path, provider: &str) -> Result<()> {

@@ -22,4 +22,5 @@ pub mod sandbox;
 pub mod session;
 pub mod skills;
 pub mod snapshot;
+pub mod subagents;
 pub mod transcript;

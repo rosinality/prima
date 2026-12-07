@@ -30,7 +30,7 @@ pub struct Pipes {
     pub child_replies: std::os::fd::OwnedFd,
 }
 
-fn pipe() -> std::io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
+pub(crate) fn pipe() -> std::io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
     use std::os::fd::FromRawFd;
     let mut fds = [0; 2];
     // Close-on-exec: only the copies at 11 and 12 reach the command. Linux sets it atomically; macOS has no pipe2.

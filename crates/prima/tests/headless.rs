@@ -360,11 +360,12 @@ fn a_sandboxed_command_starts_a_subagent_through_prima() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "stderr: {stderr}");
     assert_eq!(std::fs::read_to_string(work.join("sub.txt")).unwrap(), "hi\n");
-    assert!(stderr.contains("subagent started: write sub.txt saying hi"), "{stderr}");
     let seen = seen.lock().unwrap();
-    assert!(seen[0].body["messages"].to_string().contains(&format!("subagents: `{exe} -p 'TASK'`")));
+    let first = seen[0].body["messages"].to_string();
+    assert!(first.contains(&format!("`{exe} agent start 'TASK'`")) && first.contains(&format!("`{exe} -p 'TASK'` waits")), "{first}");
     let last = seen.last().unwrap().body["messages"].to_string();
     assert!(last.contains("wrote sub.txt") && last.contains("[exit 0"), "{last}");
+    assert!(!last.contains("outlived the command"), "a -p that finished in its command needs no note");
     // The subagent's ledger: the person's message as theirs, the task as the parent agent's.
     let sessions: Vec<_> = std::fs::read_dir(home.join("sessions")).unwrap().flatten().map(|e| e.path()).collect();
     assert_eq!(sessions.len(), 2);
@@ -429,37 +430,103 @@ fn listing_mcp_tools_does_not_run_what_a_sandboxed_command_planted() {
 }
 
 #[test]
-fn a_subagent_cut_off_by_its_commands_timeout_stops_its_own_command() {
+fn a_subagent_outlives_a_command_cut_off_by_its_timeout_and_reports() {
     if !prima_core::sandbox::available() {
         return eprintln!("no sandbox on this system; skipped");
     }
     let exe = std::path::Path::new(env!("CARGO_BIN_EXE_prima")).canonicalize().unwrap().display().to_string();
-    let (port, _seen) = serve(move |body, _| {
+    let (port, seen) = serve(move |body, _| {
         let first = body["messages"][0].to_string();
         let results = body["messages"].to_string().matches("tool_result").count();
         if first.contains("slow task") {
             return match results {
-                0 => sse(&[json!({"type": "tool_use", "id": "c1", "input": {"command": "sleep 6; touch late.txt"}})], "tool_use"),
-                _ => sse(&[json!({"type": "text", "text": "finished"})], "end_turn"),
+                0 => sse(&[json!({"type": "tool_use", "id": "c1", "input": {"command": "sleep 4; touch late.txt"}})], "tool_use"),
+                _ => sse(&[json!({"type": "text", "text": "finished the slow task"})], "end_turn"),
             };
         }
         match results {
             0 => sse(&[json!({"type": "tool_use", "id": "p1", "input": {"command": format!("{exe} -p 'slow task'"), "timeout_s": 2}})], "tool_use"),
-            _ => sse(&[json!({"type": "text", "text": "gave up"})], "end_turn"),
+            _ => sse(&[json!({"type": "text", "text": "noted"})], "end_turn"),
         }
     });
     let (_root, home, work) = setup(port);
     let out = prima(&home, &work, "delegate the job");
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    std::thread::sleep(std::time::Duration::from_secs(7));
-    if work.join("late.txt").exists() {
-        for s in std::fs::read_dir(home.join("sessions")).unwrap().flatten() {
-            let t = std::fs::read_to_string(s.path().join("context/transcript.json")).unwrap_or_default();
-            eprintln!("SESSION {}: {}", s.path().display(), &t[t.len().saturating_sub(1500)..]);
-        }
-        eprintln!("PARENT STDERR: {}", String::from_utf8_lossy(&out.stderr));
+    // Its work is not thrown away: it finished, and its report reached the (headless, waiting) parent.
+    assert!(work.join("late.txt").exists());
+    let last = seen.lock().unwrap().iter().rev().find(|r| !r.body["messages"][0].to_string().contains("slow task")).unwrap().body["messages"].to_string();
+    assert!(last.contains("[harness] Subagent a1 finished") && last.contains("finished the slow task"), "{last}");
+    // And the model is told how this is meant to be done.
+    assert!(last.contains("a1 outlived the command") && last.contains("prima agent start"), "{last}");
+}
+
+/// A job a sandboxed command leaves running outlives it, and the command still ends when its shell does (not when
+/// the job does).
+#[test]
+fn a_detached_job_outlives_its_sandboxed_command() {
+    if !prima_core::sandbox::available() {
+        return eprintln!("no sandbox on this system; skipped");
     }
-    assert!(!work.join("late.txt").exists(), "the subagent's command must not outlive it");
+    let (port, seen) = serve(move |body, _| match body["messages"].to_string().matches("tool_result").count() {
+        0 => sse(&[json!({"type": "tool_use", "id": "c1", "input": {"command": "nohup sh -c 'sleep 2; echo la\"\"ter-done > late.txt' >/dev/null 2>&1 & exit 3"}})], "tool_use"),
+        1 => sse(&[json!({"type": "tool_use", "id": "c2", "input": {"command": "sleep 3; cat late.txt"}})], "tool_use"),
+        _ => sse(&[json!({"type": "text", "text": "ok"})], "end_turn"),
+    });
+    let (_root, home, work) = setup(port);
+    let out = prima(&home, &work, "leave a job running");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let seen = seen.lock().unwrap();
+    let first = seen[1].body["messages"].to_string();
+    // The command's own exit status, and at once rather than after the job's 2 s.
+    let shown = first.split("[exit 3, ").nth(1).unwrap_or_else(|| panic!("{first}"));
+    let secs: f64 = shown.split('s').next().unwrap().parse().unwrap();
+    assert!(secs < 1.5, "{first}");
+    // (Quoted apart in the command, so only the job's output has it whole.)
+    assert!(seen[2].body["messages"].to_string().contains("later-done"), "{}", seen[2].body["messages"]);
+    assert!(work.join("late.txt").exists());
+}
+
+/// On Linux this needs prima's init in the sandbox's PID namespace: with bwrap's own, the namespace ended with the
+/// command and took the detached `prima -p` with it.
+#[test]
+fn detached_prima_p_subagents_keep_their_channel_and_run_at_once() {
+    if !prima_core::sandbox::available() {
+        return eprintln!("no sandbox on this system; skipped");
+    }
+    let exe = std::path::Path::new(env!("CARGO_BIN_EXE_prima")).canonicalize().unwrap().display().to_string();
+    let (port, seen) = serve(move |body, _| {
+        let first = body["messages"][0].to_string();
+        let results = body["messages"].to_string().matches("tool_result").count();
+        for t in ["part one", "part two"] {
+            if first.contains(t) && !first.contains("both parts") {
+                return match results {
+                    0 => sse(&[json!({"type": "tool_use", "id": "w", "input": {"command": "sleep 3"}})], "tool_use"),
+                    _ => sse(&[json!({"type": "text", "text": format!("summary of {t}")})], "end_turn"),
+                };
+            }
+        }
+        // The parent: the pattern from the field, then a look at the logs.
+        let cmds = [
+            format!("run(){{ nohup {exe} -p \"$2\" > \"$1.txt\" 2>&1 & }}; run one 'part one'; sleep 0.5; run two 'part two'"),
+            "sleep 5; cat one.txt two.txt".to_string(),
+        ];
+        match cmds.get(results) {
+            Some(c) => sse(&[json!({"type": "tool_use", "id": format!("p{results}"), "input": {"command": c, "timeout_s": 30}})], "tool_use"),
+            None => sse(&[json!({"type": "text", "text": "both read"})], "end_turn"),
+        }
+    });
+    let (_root, home, work) = setup(port);
+    let t = std::time::Instant::now();
+    let out = prima(&home, &work, "summarize both parts");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(std::fs::read_to_string(work.join("one.txt")).unwrap().trim(), "summary of part one");
+    assert_eq!(std::fs::read_to_string(work.join("two.txt")).unwrap().trim(), "summary of part two");
+    // At once: each takes about 3.5 s; one after the other, the second would not be done when the parent looks
+    // after 5 s.
+    let parent = seen.lock().unwrap().iter().rev().find(|r| r.body["messages"][0].to_string().contains("both parts")).unwrap().body["messages"].to_string();
+    assert!(parent.contains("summary of part one\\nsummary of part two"), "{parent}");
+    assert!(parent.contains("outlived the command"), "{parent}");
+    assert!(t.elapsed() < std::time::Duration::from_secs(20));
 }
 
 fn named_agent_run(yolo: bool) {
@@ -871,4 +938,208 @@ fn the_web_page_speaks_acp_behind_its_token() {
     assert_eq!(next(&|v| v["id"] == 4)["result"]["sessions"][0]["sessionId"], sid.as_str());
     let _ = child.kill();
     let _ = child.wait();
+}
+
+/// A stand-in model for background subagents: the parent runs *parent_cmds* one per turn step, then replies; a
+/// subagent (its first message holds "JOB:") runs what its latest instruction names.
+fn background_api(parent_cmds: Vec<String>) -> (u16, Arc<Mutex<Vec<Recorded>>>) {
+    serve(move |body, _| {
+        let msgs = body["messages"].as_array().unwrap();
+        let first = msgs[0].to_string();
+        let last = msgs.last().unwrap().to_string();
+        let calls = body["messages"].to_string().matches("\"tool_use\"").count();
+        if first.contains("JOB:") {
+            // A subagent: `SLOW` runs a slow command once; otherwise it answers what it was last told.
+            if last.contains("SLOW") && !last.contains("tool_result") {
+                return sse(&[json!({"type": "tool_use", "id": format!("s{calls}"), "input": {"command": "sleep 4; touch late-sub.txt"}})], "tool_use");
+            }
+            let said = if last.contains("now more") { "did more" } else { "job done" };
+            return sse(&[json!({"type": "text", "text": said})], "end_turn");
+        }
+        match parent_cmds.get(calls) {
+            Some(c) if !last.contains("Subagent a1") || calls == 0 => {
+                sse(&[json!({"type": "tool_use", "id": format!("p{calls}"), "input": {"command": c, "timeout_s": 60}})], "tool_use")
+            }
+            _ => sse(&[json!({"type": "text", "text": format!("parent done after {calls} commands")})], "end_turn"),
+        }
+    })
+}
+
+fn ledgers(home: &std::path::Path) -> Vec<String> {
+    std::fs::read_dir(home.join("sessions")).unwrap().flatten().map(|s| std::fs::read_to_string(s.path().join("state/ledger.jsonl")).unwrap_or_default()).collect()
+}
+
+#[test]
+fn a_background_subagent_reports_and_takes_more_instructions() {
+    if !prima_core::sandbox::available() {
+        return eprintln!("no sandbox on this system; skipped");
+    }
+    let exe = std::path::Path::new(env!("CARGO_BIN_EXE_prima")).canonicalize().unwrap().display().to_string();
+    let cmds = vec![
+        format!("{exe} agent start 'JOB: count things'"),
+        format!("{exe} agent wait a1"),
+        format!("{exe} agent send a1 'now more'; {exe} agent wait a1; {exe} agent list"),
+    ];
+    let (port, seen) = background_api(cmds);
+    let (_root, home, work) = setup(port);
+    let out = prima(&home, &work, "use a background subagent");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    let seen = seen.lock().unwrap();
+    let parent: Vec<String> = seen.iter().filter(|r| !r.body["messages"][0].to_string().contains("JOB:")).map(|r| r.body["messages"].to_string()).collect();
+    let all = parent.last().unwrap();
+    assert!(all.contains("started a1"), "{all}");
+    assert!(all.contains("=== a1 (idle) ===\\njob done"), "{all}");
+    assert!(all.contains("did more") && all.contains("a1 - [idle]"), "{all}");
+    // The subagent's record: the person's message as theirs, both instructions as the parent agent's.
+    let l = ledgers(&home);
+    let child = l.iter().find(|x| x.contains("JOB: count things") && x.contains("\"delegated\"")).expect("a subagent ledger");
+    assert!(child.matches("\"kind\":\"delegated\"").count() >= 2 && child.contains("now more"), "{child}");
+    assert!(!child.contains("\"kind\":\"user\",\"text\":\"now more\""), "an instruction from the agent is not the person's");
+    let parent_ledger = l.iter().find(|x| x.contains("use a background subagent") && !x.contains("\"delegated\"")).unwrap();
+    assert!(!parent_ledger.contains("job done"), "a report is never the person's words");
+}
+
+#[test]
+fn a_headless_parent_waits_for_its_subagent_and_goes_on_with_the_report() {
+    if !prima_core::sandbox::available() {
+        return eprintln!("no sandbox on this system; skipped");
+    }
+    let exe = std::path::Path::new(env!("CARGO_BIN_EXE_prima")).canonicalize().unwrap().display().to_string();
+    let (port, seen) = background_api(vec![format!("{exe} agent start 'JOB: background'")]);
+    let (_root, home, work) = setup(port);
+    let out = prima(&home, &work, "start one and finish");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let seen = seen.lock().unwrap();
+    let last = seen.iter().rev().find(|r| !r.body["messages"][0].to_string().contains("JOB:")).unwrap().body["messages"].to_string();
+    assert!(last.contains("[harness] Subagent a1 finished") && last.contains("job done"), "{last}");
+}
+
+#[test]
+fn pausing_stops_a_subagents_command_and_deny_rules_hold_for_agent_commands() {
+    if !prima_core::sandbox::available() {
+        return eprintln!("no sandbox on this system; skipped");
+    }
+    let exe = std::path::Path::new(env!("CARGO_BIN_EXE_prima")).canonicalize().unwrap().display().to_string();
+    let cmds = vec![format!("{exe} agent start 'JOB: SLOW'; sleep 2; {exe} agent pause a1; sleep 1; {exe} agent list")];
+    let (port, seen) = background_api(cmds);
+    let (_root, home, work) = setup(port);
+    let out = prima(&home, &work, "start and pause");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    std::thread::sleep(std::time::Duration::from_secs(4));
+    assert!(!work.join("late-sub.txt").exists(), "a paused subagent's command must stop");
+    let last = seen.lock().unwrap().iter().rev().find(|r| !r.body["messages"][0].to_string().contains("JOB:")).unwrap().body["messages"].to_string();
+    assert!(last.contains("a1 - [paused]"), "{last}");
+
+    // A rule for subagents in general blocks the background forms too.
+    let cmds = vec![format!("{exe} agent start 'JOB: x'; echo start=$?")];
+    let (port, seen) = background_api(cmds);
+    let (_root, home, work) = setup(port);
+    let cfg = home.join("config.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    // Written for the new form only.
+    std::fs::write(&cfg, format!("{text}[rules]\ndeny = [\"prima agent *\"]\n")).unwrap();
+    assert!(prima(&home, &work, "try").status.success());
+    let last = seen.lock().unwrap().last().unwrap().body["messages"].to_string();
+    assert!(last.contains("blocked by the deny rule `prima agent *`") && last.contains("start=1"), "{last}");
+}
+
+#[test]
+fn a_killed_parent_takes_its_subagents_commands_with_it() {
+    if !prima_core::sandbox::available() {
+        return eprintln!("no sandbox on this system; skipped");
+    }
+    let exe = std::path::Path::new(env!("CARGO_BIN_EXE_prima")).canonicalize().unwrap().display().to_string();
+    let (port, _seen) = background_api(vec![format!("{exe} agent start 'JOB: SLOW'; sleep 30")]);
+    let (_root, home, work) = setup(port);
+    let mut parent = Command::new(env!("CARGO_BIN_EXE_prima"))
+        .args(["-p", "start one"])
+        .current_dir(&work)
+        .env("PRIMA_HOME", &home)
+        .env("ANTHROPIC_API_KEY", "sk-test-key")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(2500));
+    // SIGKILL: no clean-up of its own. The subagent sees its stdin close.
+    parent.kill().unwrap();
+    parent.wait().unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(5));
+    assert!(!work.join("late-sub.txt").exists(), "the subagent's command must not outlive a killed parent");
+}
+
+#[test]
+fn a_parents_limits_reach_a_subagent_before_its_next_command() {
+    if !prima_core::sandbox::available() {
+        return eprintln!("no sandbox on this system; skipped");
+    }
+    let (port, _seen) = serve(|body, _| match body["messages"].to_string().matches("tool_result").count() {
+        0 => sse(&[json!({"type": "tool_use", "id": "x1", "input": {"command": "echo out > ../escaped.txt", "escalate": true}})], "tool_use"),
+        _ => sse(&[json!({"type": "text", "text": "ok"})], "end_turn"),
+    });
+    let (_root, home, work) = setup(port);
+    let parent_ledger = home.join("parent-ledger.jsonl");
+    std::fs::write(&parent_ledger, "").unwrap();
+    // A subagent process, as the manager starts one (yolo: nothing would stop it but the parent's limits).
+    let mut child = Command::new(env!("CARGO_BIN_EXE_prima"))
+        .args(["acp", "--mode", "yolo"])
+        .env("PRIMA_HOME", &home)
+        .env("ANTHROPIC_API_KEY", "sk-test-key")
+        .env("PRIMA_PARENT_LEDGER", &parent_ledger)
+        .env("PRIMA_PARENT_SESSION", "parent")
+        .env("PRIMA_DEPTH", "1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    fn answer(out: &mut impl BufRead, id: u64) -> Value {
+        loop {
+            let mut l = String::new();
+            out.read_line(&mut l).unwrap();
+            let r: Value = serde_json::from_str(&l).unwrap();
+            if r["id"] == id && r.get("method").is_none() {
+                return r;
+            }
+        }
+    }
+    writeln!(stdin, "{}", json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}})).unwrap();
+    answer(&mut out, 1);
+    writeln!(stdin, "{}", json!({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": work, "mcpServers": []}})).unwrap();
+    let sid = answer(&mut out, 2)["result"]["sessionId"].as_str().unwrap().to_string();
+    // The parent switched to ask with nobody to ask: from now on, nothing outside the sandbox (yolo or not).
+    writeln!(stdin, "{}", json!({"jsonrpc": "2.0", "method": "_prima/limits", "params": {"sessionId": sid, "mode": "auto",
+        "refuse": "the parent session is in ask mode and nobody can be asked", "paused": false, "person": false}})).unwrap();
+    writeln!(stdin, "{}", json!({"jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "go"}]}})).unwrap();
+    let r = answer(&mut out, 3);
+    assert_eq!(r["result"]["stopReason"], "end_turn", "{r}");
+    assert!(!work.parent().unwrap().join("escaped.txt").exists(), "the parent's refusal reached the subagent");
+    // Its record: the prompt is the parent agent's.
+    let child_ledger = ledgers(&home).into_iter().find(|l| l.contains("\"delegated\"")).unwrap();
+    assert!(child_ledger.contains("nobody can be asked"), "{child_ledger}");
+    drop(stdin);
+    let _ = child.wait();
+}
+
+#[test]
+fn background_subagents_started_together_share_the_budget() {
+    if !prima_core::sandbox::available() {
+        return eprintln!("no sandbox on this system; skipped");
+    }
+    let exe = std::path::Path::new(env!("CARGO_BIN_EXE_prima")).canonicalize().unwrap().display().to_string();
+    let (port, seen) = background_api(vec![format!("{exe} agent start 'JOB: one'; {exe} agent start 'JOB: two'; {exe} agent wait")]);
+    let (_root, home, work) = setup(port);
+    let out = Command::new(env!("CARGO_BIN_EXE_prima"))
+        .args(["--max-cost", "1", "-p", "two at once"])
+        .current_dir(&work)
+        .env("PRIMA_HOME", &home)
+        .env("ANTHROPIC_API_KEY", "sk-test-key")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let last = seen.lock().unwrap().iter().rev().find(|r| !r.body["messages"][0].to_string().contains("JOB:")).unwrap().body["messages"].to_string();
+    assert!(last.contains("started a1") && last.contains("started a2"), "the second must not find the budget spent: {last}");
+    assert!(!last.contains("budget for a subagent is spent"), "{last}");
 }

@@ -625,13 +625,13 @@ async fn queued_messages_reach_the_model_at_its_next_step_and_are_the_persons() 
         return eprintln!("no sandbox on this system; skipped");
     }
     let e = env();
-    type Inbox = Arc<Mutex<Vec<String>>>;
+    type Inbox = Arc<Mutex<Vec<prima_core::agent::Queued>>>;
     let inbox: Arc<Mutex<Option<Inbox>>> = Arc::default();
     let (i2, i3) = (inbox.clone(), inbox.clone());
     let steps = vec![
         // While the first command is being decided, the person sends one more message.
         check(
-            move |_| i2.lock().unwrap().as_ref().unwrap().lock().unwrap().push("also run the tests".into()),
+            move |_| i2.lock().unwrap().as_ref().unwrap().lock().unwrap().push(prima_core::agent::Queued { text: "also run the tests".into(), person: true }),
             fake::bash("t1", json!({"command": "true"})),
         ),
         check(
@@ -640,7 +640,7 @@ async fn queued_messages_reach_the_model_at_its_next_step_and_are_the_persons() 
                 assert_eq!(blocks[0]["type"], "tool_result");
                 assert_eq!(blocks.last().unwrap()["text"], "also run the tests", "{blocks:?}");
                 // Queued while this reply is written: the turn goes on with it.
-                i3.lock().unwrap().as_ref().unwrap().lock().unwrap().push("and one more".into());
+                i3.lock().unwrap().as_ref().unwrap().lock().unwrap().push(prima_core::agent::Queued { text: "and one more".into(), person: true });
             },
             fake::text("ok"),
         ),
