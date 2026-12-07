@@ -284,7 +284,40 @@ pub async fn run(base: Config, cfg: Config, spec: Spec, home: PathBuf, session: 
         terminal.draw(|f| view::draw(f, &mut app))?;
         let mut away: Option<Away> = None;
         tokio::select! {
-            Some(Ok(ev)) = keys.next() => {
+            Some(Ok(mut ev)) = keys.next() => {
+                // A terminal's late answer to the background query (a multiplexer such as tmux or artty may
+                // answer the device-attributes query itself, at once, and pass this one on to the terminal) comes
+                // as keys: Alt+']', the reply, then ESC '\' or BEL. It arrives at once; drop it.
+                if let TermEvent::Key(k) = &ev
+                    && is_reply_start(k)
+                {
+                    let mut held = vec![*k];
+                    let mut next = None;
+                    loop {
+                        match tokio::time::timeout(Duration::from_millis(50), keys.next()).await {
+                            Ok(Some(Ok(TermEvent::Key(k)))) if k.kind != KeyEventKind::Press => {}
+                            Ok(Some(Ok(TermEvent::Key(k)))) if reply_char(&k).is_some() && held.len() < 512 => held.push(k),
+                            Ok(Some(Ok(e))) => {
+                                next = Some(e);
+                                break;
+                            }
+                            _ => break,
+                        }
+                    }
+                    let text: String = held[1..].iter().filter_map(reply_char).collect();
+                    let ended = matches!(&next, Some(TermEvent::Key(k)) if is_reply_end(k));
+                    if ended && looks_like_reply(&text) {
+                        continue;
+                    }
+                    // Typed after all: the keys as they came.
+                    for k in held {
+                        let _ = app.key(k);
+                    }
+                    match next {
+                        Some(e) => ev = e,
+                        None => continue,
+                    }
+                }
                 if let TermEvent::Mouse(m) = &ev {
                     match m.kind {
                         MouseEventKind::ScrollUp => { app.scroll_by(3); }
@@ -908,7 +941,7 @@ fn terminal_background() -> Option<(u8, u8, u8)> {
     let mut out = std::io::stdout();
     out.write_all(b"\x1b]11;?\x1b\\\x1b[c").ok()?;
     out.flush().ok()?;
-    let deadline = Instant::now() + Duration::from_millis(1000);
+    let mut deadline = Instant::now() + Duration::from_millis(1000);
     let mut buf = Vec::new();
     loop {
         let left = deadline.saturating_duration_since(Instant::now()).as_millis() as i32;
@@ -924,10 +957,47 @@ fn terminal_background() -> Option<(u8, u8, u8)> {
         }
         buf.extend_from_slice(&chunk[..n as usize]);
         if da_reply_ended(&buf) {
-            break;
+            if osc11_ended(&buf) {
+                break;
+            }
+            // A multiplexer may have answered the second query itself; the terminal's colour can still be on its
+            // way. A little longer for it (terminals without OSC 11 pay this once, at start).
+            deadline = deadline.min(Instant::now() + Duration::from_millis(200));
         }
     }
     parse_osc11(&String::from_utf8_lossy(&buf))
+}
+
+fn is_reply_start(k: &crossterm::event::KeyEvent) -> bool {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    k.kind == KeyEventKind::Press && k.code == KeyCode::Char(']') && k.modifiers == KeyModifiers::ALT
+}
+
+/// ESC '\' (Alt+'\') or BEL (Ctrl-G).
+fn is_reply_end(k: &crossterm::event::KeyEvent) -> bool {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    (k.code == KeyCode::Char('\\') && k.modifiers == KeyModifiers::ALT) || (k.code == KeyCode::Char('g') && k.modifiers == KeyModifiers::CONTROL)
+}
+
+fn reply_char(k: &crossterm::event::KeyEvent) -> Option<char> {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    match k.code {
+        KeyCode::Char(c) if (k.modifiers - KeyModifiers::SHIFT).is_empty() && !c.is_control() => Some(c),
+        _ => None,
+    }
+}
+
+/// What follows `ESC ]` in a terminal's reply: a number, ';', then its value (`11;rgb:2121/2525/2b2b`).
+fn looks_like_reply(text: &str) -> bool {
+    let digits = text.chars().take_while(char::is_ascii_digit).count();
+    digits > 0 && text[digits..].starts_with(';')
+}
+
+/// An OSC 11 reply in *buf*, ended (BEL or ESC '\').
+fn osc11_ended(buf: &[u8]) -> bool {
+    let Some(at) = buf.windows(4).position(|w| w == b"]11;") else { return false };
+    let rest = &buf[at + 4..];
+    rest.contains(&0x07) || rest.windows(2).any(|w| w == b"\x1b\\")
 }
 
 fn da_reply_ended(buf: &[u8]) -> bool {
@@ -1032,12 +1102,28 @@ mod tests {
     use ratatui::style::Color;
 
     #[test]
+    fn a_late_background_reply_is_told_from_typing() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        assert!(looks_like_reply("11;rgb:2121/2525/2b2b"));
+        assert!(!looks_like_reply("hello") && !looks_like_reply("11") && !looks_like_reply(";x"));
+        assert!(is_reply_start(&KeyEvent::new(KeyCode::Char(']'), KeyModifiers::ALT)));
+        assert!(!is_reply_start(&KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE)));
+        assert!(is_reply_end(&KeyEvent::new(KeyCode::Char('\\'), KeyModifiers::ALT)));
+        assert!(is_reply_end(&KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL)));
+        assert_eq!(reply_char(&KeyEvent::new(KeyCode::Char('B'), KeyModifiers::SHIFT)), Some('B'));
+        assert_eq!(reply_char(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)), None);
+    }
+
+    #[test]
     fn background_replies_parse() {
         assert_eq!(parse_osc11("\x1b]11;rgb:1e1e/1e1e/2e2e\x1b\\\x1b[?62;22c"), Some((30, 30, 46)));
         assert_eq!(parse_osc11("\x1b]11;rgb:ff/ff/ff\x07"), Some((255, 255, 255)));
         assert_eq!(parse_osc11("\x1b[?1;2c"), None);
         assert!(da_reply_ended(b"\x1b]11;rgb:0/0/0\x07\x1b[?62;22c"));
         assert!(!da_reply_ended(b"\x1b]11;rgb:0/0/0\x07\x1b[?62;2"));
+        assert!(osc11_ended(b"\x1b[?62;22c\x1b]11;rgb:0/0/0\x1b\\"));
+        assert!(osc11_ended(b"\x1b]11;rgb:0/0/0\x07"));
+        assert!(!osc11_ended(b"\x1b[?62;22c\x1b]11;rgb:0/0"));
     }
 
     #[test]
