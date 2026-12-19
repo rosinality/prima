@@ -517,6 +517,23 @@ request must carry the random token in the printed address, and requests naming 
 site's page are refused. The page loads nothing from elsewhere and shows the model's and commands' output as text,
 never as HTML.
 
+### Hooks that are told
+
+Four more hooks only observe: `session_start`, `turn_start`, `turn_end` and `post_bash`, set like the others in
+`~/.prima/config.toml`. Each gets one JSON object on stdin (`{"event", "session", ...}`: the cwd, the person's
+message, the turn's status, reply and cost, or a command with its exit code and output file), runs in the background
+(30 s unless `timeout_s` says otherwise), and changes nothing: what it prints is ignored, and one that fails or
+times out is passed over. In subagents they run too, with `"subagent": true`.
+
+## Questions mid-turn
+
+The model can ask you something without ending its turn: `prima ask 'QUESTION'` in a command. In the terminal the
+question appears above the input; type the answer and press Enter (Esc declines). An editor (ACP v2) that takes
+forms (`capabilities.elicitation.form`) shows it as a form. The command waits for you, its timeout held meanwhile.
+Your answer goes in the classifier's record with its question, so a bare "yes" never stands alone. With no one to
+ask (`prima -p`, a subagent, an editor without forms) the model is not offered it, and a question is refused at
+once.
+
 ## Telling the terminal
 
 In a terminal that takes them (artty; Rex), the interface says what it is doing and how to come back:

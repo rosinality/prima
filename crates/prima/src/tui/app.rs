@@ -279,6 +279,12 @@ pub struct Approval {
     pub reply: oneshot::Sender<bool>,
 }
 
+/// The model's question to the person (`prima ask`): answered from the input (Enter), or declined (Esc).
+pub struct Question {
+    pub text: String,
+    pub reply: oneshot::Sender<Option<String>>,
+}
+
 /// What a key press asks the outside world to do.
 #[derive(Debug, PartialEq)]
 pub enum Action {
@@ -337,6 +343,8 @@ pub struct App {
     pub expanded: std::collections::HashSet<usize>,
     /// A subagent's own conversation, shown read-only in place of this one (Esc closes it).
     pub peek: Option<Peek>,
+    /// The model's question waiting for the person's answer.
+    pub question: Option<Question>,
     /// Output of the commands running now, by tool call id.
     pub live: std::collections::HashMap<String, LiveOut>,
     /// What the context holds, and the model's window when known.
@@ -415,6 +423,7 @@ impl App {
             live: Default::default(),
             usage: None,
             peek: None,
+            question: None,
             body_top: 0,
             row_owner: Vec::new(),
             user_bg: ratatui::style::Color::Indexed(236),
@@ -607,6 +616,34 @@ impl App {
 
     pub fn key(&mut self, k: KeyEvent) -> Action {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        // The model's question: the input is the answer. Enter sends it, Esc (or Ctrl-C) declines.
+        if self.question.is_some() && self.approval.is_none() {
+            let send = |me: &mut Self, answer: Option<String>| {
+                let q = me.question.take().unwrap();
+                match &answer {
+                    Some(a) => me.items.push(Item::User(a.clone())),
+                    None => me.items.push(Item::Notice("you did not answer".into())),
+                }
+                let _ = q.reply.send(answer);
+            };
+            match k.code {
+                KeyCode::Enter if !k.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SHIFT) && !self.input.trim().is_empty() => {
+                    let a = std::mem::take(&mut self.input).trim().to_string();
+                    self.cursor = 0;
+                    send(self, Some(a));
+                    return Action::None;
+                }
+                KeyCode::Esc => {
+                    send(self, None);
+                    return Action::None;
+                }
+                KeyCode::Char('c') if ctrl => {
+                    send(self, None);
+                    return Action::None;
+                }
+                _ => {}
+            }
+        }
         // A subagent on view: Esc goes back to this conversation (an approval still comes first).
         if self.peek.is_some() && self.approval.is_none() && k.code == KeyCode::Esc {
             self.peek = None;
@@ -1538,6 +1575,26 @@ mod tests {
         a.busy = false;
         assert_eq!(a.key(KeyEvent::new(KeyCode::Left, KeyModifiers::ALT)), Action::Cycle(-1));
         assert_eq!(a.key(KeyEvent::new(KeyCode::Right, KeyModifiers::ALT)), Action::Cycle(1));
+    }
+
+    #[test]
+    fn a_question_is_answered_from_the_input_or_declined() {
+        let mut a = App::new("m", Mode::Auto, "s");
+        let (tx, mut rx) = oneshot::channel();
+        a.question = Some(Question { text: "Which colour?".into(), reply: tx });
+        a.key(key(KeyCode::Enter));
+        assert!(a.question.is_some(), "an empty answer is not sent");
+        for c in "blue".chars() {
+            a.key(key(KeyCode::Char(c)));
+        }
+        assert_eq!(a.key(key(KeyCode::Enter)), Action::None);
+        assert_eq!(rx.try_recv().unwrap(), Some("blue".into()));
+        assert!(a.input.is_empty() && matches!(a.items.last(), Some(Item::User(t)) if t == "blue"));
+        let (tx, mut rx) = oneshot::channel();
+        a.question = Some(Question { text: "Again?".into(), reply: tx });
+        a.busy = true;
+        assert_eq!(a.key(key(KeyCode::Esc)), Action::None, "Esc declines, it does not stop the turn");
+        assert_eq!(rx.try_recv().unwrap(), None);
     }
 
     #[test]

@@ -690,6 +690,7 @@ mod tests {
                 secret_envs: &[],
                 broker: None,
                 on_output: None,
+                hold: None,
             },
             &tokio_util::sync::CancellationToken::new(),
         ))

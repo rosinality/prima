@@ -80,6 +80,16 @@ struct AcpApprover {
 
 #[async_trait::async_trait]
 impl prima_core::gate::Approver for AcpApprover {
+    fn can_ask(&self) -> bool {
+        self.v2.as_ref().is_some_and(|v| v.elicit)
+    }
+
+    async fn ask(&self, question: &str) -> Option<Option<String>> {
+        let v2 = self.v2.as_ref().filter(|v| v.elicit)?;
+        let tool = self.current.lock().unwrap().clone();
+        crate::acp2::ask(&self.out, &self.session, v2, &tool, question).await
+    }
+
     async fn approve_child(&self, session: &str, tool: &str, command: &str, why: &str) -> Option<bool> {
         match &self.v2 {
             // Asked under the subagent's own session, where its command is shown.
@@ -242,6 +252,8 @@ pub struct Server {
     started: std::sync::atomic::AtomicBool,
     /// The client said it can rewind a session (v2 draft `capabilities.session.rewind`): its cursors may offer it.
     pub(crate) client_rewind: std::sync::atomic::AtomicBool,
+    /// The client can put a form to the person (v2 `capabilities.elicitation.form`): `prima ask` goes there.
+    pub(crate) client_elicit: std::sync::atomic::AtomicBool,
 }
 
 impl Server {
@@ -257,6 +269,7 @@ impl Server {
             version: Default::default(),
             started: Default::default(),
             client_rewind: Default::default(),
+            client_elicit: Default::default(),
         })
     }
 
@@ -286,6 +299,7 @@ impl Server {
         }
         self.version.store(version, Ordering::SeqCst);
         self.client_rewind.store(params["capabilities"]["session"]["rewind"].is_object(), Ordering::SeqCst);
+        self.client_elicit.store(params["capabilities"]["elicitation"]["form"].is_object(), Ordering::SeqCst);
         if version == PROTOCOL_VERSION_2 {
             return Ok(crate::acp2::initialize_result());
         }
@@ -496,7 +510,10 @@ pub(crate) async fn open(server: &Server, params: &Value, load: bool, v2: bool) 
         return Err((-32603, "no sandbox is available on this system; start prima acp --mode yolo to go without one".to_string()).into());
     }
     let current: Arc<Mutex<String>> = Default::default();
-    let state = v2.then(|| Arc::new(crate::acp2::V2::new(cwd.clone(), server.client_rewind.load(std::sync::atomic::Ordering::SeqCst))));
+    let state = v2.then(|| {
+        use std::sync::atomic::Ordering::SeqCst;
+        Arc::new(crate::acp2::V2::new(cwd.clone(), server.client_rewind.load(SeqCst), server.client_elicit.load(SeqCst)))
+    });
     let approver = Arc::new(AcpApprover { out: out.clone(), session: id.clone(), current: current.clone(), v2: state.clone() });
     let (o, sid, cur, st) = (out.clone(), id.clone(), current.clone(), state.clone());
     let events: prima_core::agent::EventFn = Arc::new(move |e| match &st {

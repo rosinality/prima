@@ -981,3 +981,27 @@ async fn changes_are_told_once_per_message() {
     assert!(files[0].1.ends_with("/one.txt") && patch.contains("+one"), "{files:?} {patch}");
     assert!(a.message_changes().await.is_none(), "nothing new since it was told");
 }
+
+#[tokio::test]
+async fn observer_hooks_are_told_and_a_broken_one_changes_nothing() {
+    if !prima_core::sandbox::available() {
+        return eprintln!("no sandbox on this system; skipped");
+    }
+    let e = env();
+    let log = e.home.join("hooks.log");
+    let mut cfg = Config::default();
+    let tell = |file: &std::path::Path| prima_core::hooks::Hook { command: vec!["sh".into(), "-c".into(), format!("cat >> '{}'; echo >> '{}'", file.display(), file.display())], timeout_s: None };
+    cfg.hooks.session_start = Some(tell(&log));
+    cfg.hooks.turn_start = Some(tell(&log));
+    cfg.hooks.post_bash = Some(tell(&log));
+    cfg.hooks.turn_end = Some(prima_core::hooks::Hook { command: vec!["/nonexistent/hook".into()], timeout_s: None });
+    let steps = vec![fake::bash("t1", json!({"command": "echo hi"})), fake::text("done")];
+    let (mut a, _) = agent(&e, cfg, steps, AllowAll);
+    let (status, _) = a.submit("go", &CancellationToken::new()).await.unwrap();
+    assert_eq!(status, Status::Done, "a broken hook changes nothing");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let got = std::fs::read_to_string(&log).unwrap();
+    for ev in ["\"event\":\"session_start\"", "\"event\":\"turn_start\"", "\"message\":\"go\"", "\"event\":\"post_bash\"", "\"exit_code\":0"] {
+        assert!(got.contains(ev), "{ev} in {got}");
+    }
+}

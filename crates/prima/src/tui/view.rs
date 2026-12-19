@@ -224,13 +224,24 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     // Asleep and stopped ones leave the panel; /agents lists them, and a message wakes them.
     let awake: Vec<&prima_core::subagents::Info> = app.subagents.iter().filter(|a| a.state != "asleep" && a.state != "stopped").collect();
     let shown_agents = if awake.is_empty() { 0 } else { awake.len().min(4) + usize::from(app.subagents.len() > awake.len().min(4)) };
-    let [body, input, agents, status] = Layout::vertical([
+    // The model's question, above the input that answers it.
+    let question_rows = app.question.as_ref().map(|q| wrap(&q.text, area.width.saturating_sub(4) as usize).len().min(6) as u16 + 2).unwrap_or(0);
+    let [body, question, input, agents, status] = Layout::vertical([
         Constraint::Min(3),
+        Constraint::Length(question_rows),
         Constraint::Length(input_rows as u16 + 2),
         Constraint::Length(shown_agents as u16),
         Constraint::Length(1),
     ])
     .areas(area);
+    if let Some(q) = &app.question {
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::Cyan))
+            .title(" the agent asks ")
+            .title_bottom(" type your answer · Enter sends · Esc declines ");
+        f.render_widget(Paragraph::new(q.text.clone()).wrap(Wrap { trim: false }).block(block), question);
+    }
     if shown_agents > 0 {
         let mut rows: Vec<Line> = awake
             .iter()

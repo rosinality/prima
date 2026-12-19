@@ -38,6 +38,22 @@ pub struct Hook {
 pub struct Hooks {
     pub before_compact: Option<Hook>,
     pub pre_bash: Option<Hook>,
+    /// Observers: told, never asked. They run in the background, their output is ignored, and one that fails or
+    /// times out changes nothing.
+    pub session_start: Option<Hook>,
+    pub turn_start: Option<Hook>,
+    pub turn_end: Option<Hook>,
+    pub post_bash: Option<Hook>,
+}
+
+/// Tell an observer hook *input*, in the background (30 s unless it sets its own timeout); nothing it says or does
+/// comes back.
+pub fn observe(hook: Option<&Hook>, home: &Path, input: Value) {
+    let (Some(hook), Ok(rt)) = (hook.cloned(), tokio::runtime::Handle::try_current()) else { return };
+    let home = home.to_path_buf();
+    rt.spawn(async move {
+        let _ = call(&hook, &home, &input, 30).await;
+    });
 }
 
 /// What a `before_compact` hook decided.

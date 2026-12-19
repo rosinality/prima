@@ -62,12 +62,14 @@ pub struct V2 {
     titled: AtomicBool,
     /// The client can rewind: cursors that allow it say so.
     rewind: bool,
+    /// The client takes forms (elicitation): the model's questions go to the person there.
+    pub elicit: bool,
     /// Cursors as last told, by id.
     cursors_sent: Mutex<HashMap<String, Value>>,
 }
 
 impl V2 {
-    pub fn new(cwd: PathBuf, rewind: bool) -> Self {
+    pub fn new(cwd: PathBuf, rewind: bool, elicit: bool) -> Self {
         Self {
             cwd,
             hold: Default::default(),
@@ -87,6 +89,7 @@ impl V2 {
             last_background: Default::default(),
             titled: AtomicBool::new(false),
             rewind,
+            elicit,
             cursors_sent: Default::default(),
         }
     }
@@ -453,6 +456,31 @@ pub async fn approve(out: &Out, session: &str, st: &V2, tool: &str, command: &st
     let answer = answer?;
     // Only an explicit allow runs it; anything else (cancelled, unknown) is a refusal.
     Some(answer["result"]["outcome"]["outcome"] == "selected" && answer["result"]["outcome"]["optionId"] == "allow")
+}
+
+/// The model's question (`prima ask`) as a form with one answer: the session waits on the person meanwhile, and a
+/// cancel withdraws it. `Some(None)` when they declined or cancelled.
+pub async fn ask(out: &Out, session: &str, st: &V2, tool: &str, question: &str) -> Option<Option<String>> {
+    let mut params = json!({
+        "sessionId": session,
+        "mode": "form",
+        "message": question,
+        "requestedSchema": {"type": "object", "properties": {"answer": {"type": "string", "title": "Your answer"}}, "required": ["answer"]},
+    });
+    if !tool.is_empty() {
+        params["toolCallId"] = json!(tool);
+    }
+    st.send(out, session, state("requires_action", None, None));
+    let (id, rx) = out.start_request("elicitation/create", params);
+    st.permissions.lock().unwrap().push(id);
+    let answer = rx.await.ok();
+    st.permissions.lock().unwrap().retain(|p| *p != id);
+    st.send(out, session, state("running", None, None));
+    let r = &answer?["result"];
+    Some(match (r["action"].as_str(), r["content"]["answer"].as_str()) {
+        (Some("accept"), Some(a)) if !a.trim().is_empty() => Some(a.trim().to_string()),
+        _ => None,
+    })
 }
 
 fn mode_of(v: &str) -> Option<Mode> {

@@ -39,6 +39,15 @@ pub trait Reviewer: Send + Sync {
 pub trait Approver: Send + Sync {
     /// Put the command to the person. `None` when there is nobody to ask.
     async fn approve(&self, command: &str, why: &str) -> Option<bool>;
+    /// Put the model's question to the person and wait for their answer: `None` when there is nobody to ask (or
+    /// the interface cannot), `Some(None)` when they declined.
+    async fn ask(&self, _question: &str) -> Option<Option<String>> {
+        None
+    }
+    /// Whether [`ask`] reaches someone here (the model is told it may ask only then).
+    fn can_ask(&self) -> bool {
+        false
+    }
     /// A subagent's command, from its session *session* and tool call *tool*: an interface that shows subagents'
     /// sessions asks under theirs.
     async fn approve_child(&self, _session: &str, _tool: &str, command: &str, why: &str) -> Option<bool> {

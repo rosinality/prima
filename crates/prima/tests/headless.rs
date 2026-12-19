@@ -1956,3 +1956,59 @@ fn acp_2_cursors_fork_and_rewind() {
     assert_eq!(texts(&c, &sid), ["first"], "the rewind holds");
     schema.check_all(&c.acp.seen, &c.calls);
 }
+
+#[test]
+fn the_model_asks_the_person_through_an_editors_form_and_waits() {
+    if !prima_core::sandbox::available() {
+        return eprintln!("no sandbox on this system; skipped");
+    }
+    let exe = std::path::Path::new(env!("CARGO_BIN_EXE_prima")).canonicalize().unwrap().display().to_string();
+    let e2 = exe.clone();
+    let (port, seen) = serve(move |body, _| {
+        let last = body["messages"].as_array().unwrap().last().unwrap().to_string();
+        if last.contains("tool_result") {
+            return sse(&[json!({"type": "text", "text": "noted"})], "end_turn");
+        }
+        // A command timeout shorter than the person takes: the wait must not kill it.
+        sse(&[json!({"type": "tool_use", "id": "q1", "input": {"command": format!("{e2} ask 'Which colour?'"), "timeout_s": 2}})], "tool_use")
+    });
+    let (_root, home, work) = setup(port);
+    let mut c = Acp2 { acp: Acp::start(&home, &[]), calls: Default::default(), next: 0 };
+    c.call("initialize", json!({"protocolVersion": 2, "info": {"name": "t", "version": "1"}, "capabilities": {"elicitation": {"form": {}}}}));
+    let sid = c.call("session/new", json!({"cwd": work}))["result"]["sessionId"].as_str().unwrap().to_string();
+    let at = c.mark();
+    c.call("session/prompt", json!({"sessionId": sid, "prompt": [{"type": "text", "text": "pick for me"}]}));
+    let ask = c.message_since(at, |v| v["method"] == "elicitation/create");
+    assert_eq!(ask["params"]["message"], "Which colour?");
+    assert_eq!(ask["params"]["sessionId"], sid.as_str());
+    Schema::load().check("CreateElicitationRequest", &ask["params"], "the form");
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    c.acp.send(json!({"jsonrpc": "2.0", "id": ask["id"], "result": {"action": "accept", "content": {"answer": "blue"}}}));
+    c.idle_since(at);
+    let seen = seen.lock().unwrap();
+    assert!(seen[0].body["messages"].to_string().contains(&format!("{exe} ask 'QUESTION'")), "the model is told it may ask");
+    let result = seen.last().unwrap().body["messages"].to_string();
+    assert!(result.contains("blue") && result.contains("[exit 0"), "the answer, after 3 s on a 2 s timeout: {result}");
+    let ledger = std::fs::read_to_string(home.join("sessions").join(&sid).join("state/ledger.jsonl")).unwrap();
+    assert!(ledger.contains("[answering the agent's question: Which colour?]\\nblue"), "{ledger}");
+}
+
+#[test]
+fn with_no_one_to_ask_the_question_is_refused_at_once() {
+    if !prima_core::sandbox::available() {
+        return eprintln!("no sandbox on this system; skipped");
+    }
+    let exe = std::path::Path::new(env!("CARGO_BIN_EXE_prima")).canonicalize().unwrap().display().to_string();
+    let (port, seen) = serve(move |body, _| {
+        if body["messages"].to_string().contains("tool_result") {
+            return sse(&[json!({"type": "text", "text": "ok"})], "end_turn");
+        }
+        sse(&[json!({"type": "tool_use", "id": "q1", "input": {"command": format!("{exe} ask 'Anyone?'")}})], "tool_use")
+    });
+    let (_root, home, work) = setup(port);
+    let out = prima(&home, &work, "ask something");
+    assert!(out.status.success());
+    let seen = seen.lock().unwrap();
+    assert!(!seen[0].body["messages"].to_string().contains("ask 'QUESTION'"), "not offered with no one to ask");
+    assert!(seen.last().unwrap().body["messages"].to_string().contains("there is no one to ask here"));
+}

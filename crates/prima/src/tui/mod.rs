@@ -44,6 +44,7 @@ enum ToUi {
     /// A `!` command ended: its item, its output, and whether to share it with the next message.
     ShellDone { id: String, command: String, output: String, ok: bool, share: bool },
     Approve { command: String, why: String, reply: oneshot::Sender<bool> },
+    Ask { question: String, reply: oneshot::Sender<Option<String>> },
 }
 
 enum ToAgent {
@@ -59,6 +60,17 @@ struct UiApprover(mpsc::UnboundedSender<ToUi>);
 
 #[async_trait::async_trait]
 impl prima_core::gate::Approver for UiApprover {
+    fn can_ask(&self) -> bool {
+        true
+    }
+
+    async fn ask(&self, question: &str) -> Option<Option<String>> {
+        let (tx, rx) = oneshot::channel();
+        self.0.send(ToUi::Ask { question: question.into(), reply: tx }).ok()?;
+        // The interface gone (it quit) is no answer.
+        Some(rx.await.ok().flatten())
+    }
+
     async fn approve(&self, command: &str, why: &str) -> Option<bool> {
         let (tx, rx) = oneshot::channel();
         self.0.send(ToUi::Approve { command: command.into(), why: why.into(), reply: tx }).ok()?;
@@ -591,6 +603,12 @@ pub async fn run(base: Config, cfg: Config, spec: Spec, home: PathBuf, session: 
                     ended = None;
                     cwd = workdir;
                 }
+                ToUi::Ask { question, reply } => {
+                    app.items.push(Item::Notice(format!("the agent asks: {question}")));
+                    if let Some(old) = app.question.replace(app::Question { text: question, reply }) {
+                        let _ = old.reply.send(None);
+                    }
+                }
                 ToUi::Approve { command, why, reply } => {
                     let a = Approval { command, why, reply };
                     // One at a time; the rest wait their turn, none is dropped unanswered.
@@ -611,7 +629,9 @@ pub async fn run(base: Config, cfg: Config, spec: Spec, home: PathBuf, session: 
             }
         }
         // The terminal's view of prima: waiting on the person, working, or how the last turn ended.
-        if let Some(a) = &app.approval {
+        if let Some(q) = &app.question {
+            status.set("blocked", Some("question"), &q.text);
+        } else if let Some(a) = &app.approval {
             status.set("blocked", Some("permission"), &format!("run outside the sandbox: {}", a.command.lines().next().unwrap_or_default()));
         } else if app.busy {
             status.set("working", None, if doing.is_empty() { "thinking" } else { &doing });

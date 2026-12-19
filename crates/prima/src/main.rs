@@ -128,6 +128,11 @@ enum Command {
         #[command(subcommand)]
         action: Option<mcp_cli::McpCommand>,
     },
+    /// From a command prima runs: put a question to the person and print their answer (the command waits for it).
+    Ask {
+        /// The question.
+        question: Vec<String>,
+    },
 }
 
 fn main() -> Result<()> {
@@ -166,6 +171,20 @@ fn main() -> Result<()> {
     }
     match cli.command {
         Some(Command::Login { provider }) => return login(&home, &provider),
+        Some(Command::Ask { question }) => {
+            let question = question.join(" ");
+            let Some(answer) = prima_core::broker::request(&serde_json::json!({"op": "ask", "question": question})) else {
+                bail!("`prima ask` works inside a command a prima session runs");
+            };
+            let a = answer.context("asking prima")?;
+            let reply = a["reply"].as_str().unwrap_or_default();
+            if a["status"] == "done" {
+                println!("{reply}");
+                return Ok(());
+            }
+            eprintln!("prima ask: {reply}");
+            std::process::exit(1);
+        }
         Some(Command::Agent { action }) => {
             let cwd = std::env::current_dir()?;
             let mut req = serde_json::json!({"op": "agent", "cwd": cwd});

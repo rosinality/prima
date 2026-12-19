@@ -78,6 +78,12 @@ struct CommandBroker {
     profile: Profile,
     subagents: Option<Arc<crate::subagents::Manager>>,
     mcp: Arc<crate::mcp_pool::Pool>,
+    /// For `prima ask`: who answers, what holds the command's timeout meanwhile, and where the answer is recorded.
+    approver: Arc<dyn Approver>,
+    hold: Arc<std::sync::atomic::AtomicBool>,
+    ledger: Ledger,
+    state_dir: std::path::PathBuf,
+    delegated: bool,
 }
 
 #[async_trait::async_trait]
@@ -85,6 +91,9 @@ impl crate::broker::Broker for CommandBroker {
     async fn handle(&self, request: Value) -> Value {
         if request["op"] == "mcp" {
             return self.mcp.handle(&request, self.profile).await;
+        }
+        if request["op"] == "ask" {
+            return self.ask(request["question"].as_str().unwrap_or_default()).await;
         }
         match &self.subagents {
             Some(m) => m.handle(request).await,
@@ -106,6 +115,37 @@ fn describe_supplied(s: &crate::mcp::Server) -> String {
             format!("reaches {clean}")
         }
         _ => "unknown".into(),
+    }
+}
+
+impl CommandBroker {
+    /// The model's question to the person, answered while the command waits (its timeout held). The answer goes
+    /// in the ledger with its question, so that a bare "yes" never stands alone as the person's word.
+    async fn ask(&self, question: &str) -> Value {
+        let question = question.trim();
+        if question.is_empty() {
+            return json!({"status": "error", "reply": "give the question: prima ask 'QUESTION'"});
+        }
+        if self.delegated {
+            return json!({"status": "refused", "reply": "a subagent cannot ask the person; end your turn with the question, and the agent that started you gets it"});
+        }
+        self.hold.store(true, std::sync::atomic::Ordering::SeqCst);
+        let answer = self.approver.ask(question).await;
+        self.hold.store(false, std::sync::atomic::Ordering::SeqCst);
+        let journal = crate::journal::Journal::new(&self.state_dir);
+        match answer {
+            None => json!({"status": "refused", "reply": "there is no one to ask here; decide yourself, or end your turn with the question"}),
+            Some(None) => {
+                let _ = journal.append(&crate::journal::Entry::Note { text: format!("the agent asked: {question} (not answered)") });
+                json!({"status": "declined", "reply": "the person did not answer"})
+            }
+            Some(Some(a)) => {
+                let _ = self.ledger.append(Entry::User { text: format!("[answering the agent's question: {question}]\n{a}") });
+                let _ = journal.append(&crate::journal::Entry::Note { text: format!("the agent asked: {question}") });
+                let _ = journal.append(&crate::journal::Entry::User { text: a.clone(), id: Some(crate::journal::new_id("u")), key: None, parent: false });
+                json!({"status": "done", "reply": a})
+            }
+        }
     }
 }
 
@@ -225,6 +265,8 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
         let mut gate = Gate::new(&cfg, sandbox::available(), meta.counters);
         // Listing an MCP server's tools starts a server the person set up and reads its tool list: no review.
         gate.allow.push(format!("{} mcp tools *", crate::mcp::own_command()));
+        // Asking the person something leaves nothing; their answer is theirs.
+        gate.allow.push(format!("{} ask *", crate::mcp::own_command()));
         let ledger = Ledger::new(session.ledger_path());
         let journal = crate::journal::Journal::new(&session.state_dir());
         if !journal.exists() && !messages.is_empty() {
@@ -275,6 +317,10 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
             wait_for_subagents: false,
         };
         a.notes.extend(crate::session::pending_notes(&a.session.state_dir()));
+        crate::hooks::observe(a.cfg.hooks.session_start.as_ref(), &a.home, json!({
+            "event": "session_start", "session": a.session.id, "cwd": a.workdir, "resumed": !a.messages.is_empty(),
+            "provider": a.provider, "model": a.model_name,
+        }));
         if let Some(was) = moved.filter(|_| !a.messages.is_empty()) {
             a.notes.push(format!(
                 "[harness] This session now works in {} (it was {}): commands run there, and paths from before may not apply.",
@@ -289,6 +335,22 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
 
     fn emit(&self, e: Event) {
         (self.events)(e)
+    }
+
+    /// The turn ended: the interface is told, and the person's turn_end hook.
+    fn turn_ended(&self, status: Status, reply: &str) {
+        self.emit(Event::TurnEnd { status, reply: reply.to_string() });
+        let t = &self.meter.totals;
+        crate::hooks::observe(self.cfg.hooks.turn_end.as_ref(), &self.home, json!({
+            "event": "turn_end", "session": self.session.id, "status": status, "reply": reply,
+            "cost_usd": t.cost_known.then_some(t.cost_usd), "subagent": self.delegated,
+        }));
+    }
+
+    fn turn_started(&self, message: &str) {
+        crate::hooks::observe(self.cfg.hooks.turn_start.as_ref(), &self.home, json!({
+            "event": "turn_start", "session": self.session.id, "message": message, "subagent": self.delegated,
+        }));
     }
 
     /// Add to what the person is shown again later. The journal only records: a failure to write it never stops
@@ -506,8 +568,17 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
             }
             _ => "bash (commands run in bash -lc)".to_string(),
         };
+        // Someone to ask: the model may put a question to them without ending its turn.
+        let ask = if self.approver.can_ask() && !self.delegated {
+            format!(
+                "\nquestions: `{} ask 'QUESTION'` in a command puts a question to the person and prints their answer (the command waits); for when you cannot go on well without them",
+                crate::mcp::own_command()
+            )
+        } else {
+            String::new()
+        };
         let mut parts = vec![format!(
-            "<environment>\ncwd: {}\nos: {} ({})\nshell: {shell}\ndate: {}\nmode: {}{subagents}\n</environment>",
+            "<environment>\ncwd: {}\nos: {} ({})\nshell: {shell}\ndate: {}\nmode: {}{subagents}{ask}\n</environment>",
             self.workdir.display(),
             std::env::consts::OS,
             std::env::consts::ARCH,
@@ -894,9 +965,10 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
         if !self.deliver_queued()? {
             return Ok(None);
         }
+        self.turn_started("");
         let (status, reply) = self.work(cancel).await?;
         self.save()?;
-        self.emit(Event::TurnEnd { status, reply: reply.clone() });
+        self.turn_ended(status, &reply);
         Ok(Some((status, reply)))
     }
 
@@ -946,6 +1018,7 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
         let (id, key) = self.message_meta.take().unwrap_or_else(|| (crate::journal::new_id("u"), None));
         self.record(crate::journal::Entry::User { text: typed.to_string(), id: Some(id.clone()), key, parent: !person });
         self.emit(Event::Inserted(vec![(id, typed.to_string())]));
+        self.turn_started(typed);
         let images = attached.iter().filter(|a| matches!(a, Attachment::Image { .. })).count();
         if images > 0 {
             self.record(crate::journal::Entry::Note { text: format!("{images} image(s) attached") });
@@ -972,7 +1045,7 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
         let (status, reply) = self.work(cancel).await?;
         self.finish_snapshot().await;
         self.save()?;
-        self.emit(Event::TurnEnd { status, reply: reply.clone() });
+        self.turn_ended(status, &reply);
         Ok((status, reply))
     }
 
@@ -1224,6 +1297,7 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
                 if let Some(m) = &subagents {
                     m.begin_command();
                 }
+                let hold = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let run = bash::Run {
                     command: &command,
                     timeout_s: timeout,
@@ -1234,7 +1308,17 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
                     max_chars: self.cfg.tool_output_max_chars,
                     session_dir: &self.session.dir,
                     secret_envs: &secret_envs,
-                    broker: Some(std::sync::Arc::new(CommandBroker { profile, subagents, mcp: self.mcp.clone() })),
+                    broker: Some(std::sync::Arc::new(CommandBroker {
+                        profile,
+                        subagents,
+                        mcp: self.mcp.clone(),
+                        approver: self.approver.clone(),
+                        hold: hold.clone(),
+                        ledger: self.ledger.clone(),
+                        state_dir: self.session.state_dir(),
+                        delegated: self.delegated,
+                    })),
+                    hold: Some(hold.clone()),
                     on_output: Some({
                         let (events, id) = (self.events.clone(), id.clone());
                         std::sync::Arc::new(move |b: &[u8]| events(Event::Output { id: id.clone(), data: b.to_vec() }))
@@ -1246,6 +1330,11 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
                 let outcome = bash::run(run, &own).await;
                 *self.running_call.lock().unwrap() = None;
                 self.emit(Event::Exited { id: id.clone(), code: outcome.as_ref().ok().and_then(|o| o.exit_code) });
+                crate::hooks::observe(self.cfg.hooks.post_bash.as_ref(), &self.home, json!({
+                    "event": "post_bash", "session": self.session.id, "command": command, "escalate": escalate,
+                    "exit_code": outcome.as_ref().ok().and_then(|o| o.exit_code),
+                    "output_file": outcome.as_ref().ok().map(|o| o.output_file.clone()), "subagent": self.delegated,
+                }));
                 self.bill_subagents();
                 // A `prima -p` still working after its command ended was meant for the background: say how.
                 if let Some(m) = &self.manager {
@@ -1527,9 +1616,10 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
         if !self.deliver_reports()? {
             return Ok((Status::Done, String::new()));
         }
+        self.turn_started("");
         let (status, reply) = self.work(cancel).await?;
         self.save()?;
-        self.emit(Event::TurnEnd { status, reply: reply.clone() });
+        self.turn_ended(status, &reply);
         Ok((status, reply))
     }
 

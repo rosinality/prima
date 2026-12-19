@@ -80,6 +80,8 @@ pub struct Run<'a> {
     pub broker: Option<std::sync::Arc<dyn crate::broker::Broker>>,
     /// Told the output as it is written, for an interface that shows it live.
     pub on_output: Option<OutputFn>,
+    /// Set while the command waits on the person (a question it asked): its timeout does not run out meanwhile.
+    pub hold: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 pub type OutputFn = std::sync::Arc<dyn Fn(&[u8]) + Send + Sync>;
@@ -217,7 +219,24 @@ pub async fn run(r: Run<'_>, cancel: &CancellationToken) -> Result<Outcome> {
     };
     let tail_stop = CancellationToken::new();
     let tailing = r.on_output.clone().map(|f| tokio::spawn(tail(r.output_file.clone(), f, tail_stop.clone())));
-    let deadline = tokio::time::sleep(Duration::from_secs(r.timeout_s));
+    // The timeout, which waits while the command waits on the person; then it has its full time again.
+    let hold = r.hold.clone();
+    let timeout = Duration::from_secs(r.timeout_s);
+    let deadline = async move {
+        let mut left = timeout;
+        loop {
+            tokio::time::sleep(left).await;
+            match &hold {
+                Some(h) if h.load(std::sync::atomic::Ordering::SeqCst) => {
+                    while h.load(std::sync::atomic::Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                    left = timeout;
+                }
+                _ => return,
+            }
+        }
+    };
     tokio::pin!(deadline);
     let mut done = false;
     let (exit_code, killed, cancelled) = tokio::select! {
@@ -282,6 +301,7 @@ mod tests {
             secret_envs: &[],
             broker: None,
             on_output: None,
+            hold: None,
         };
         run(r, &CancellationToken::new()).await.unwrap()
     }
@@ -323,6 +343,7 @@ mod tests {
                 secret_envs: &[],
                 broker: Some(std::sync::Arc::new(Echo)),
                 on_output: None,
+                hold: None,
             };
             let o = run(r, &CancellationToken::new()).await.unwrap();
             assert_eq!(o.exit_code, Some(0), "{profile:?}: {}", o.shown);
@@ -351,6 +372,7 @@ mod tests {
             on_output: Some(std::sync::Arc::new(move |b: &[u8]| {
                 g.lock().unwrap().push((start.elapsed().as_secs_f64(), String::from_utf8_lossy(b).into()))
             })),
+            hold: None,
         };
         run(r, &CancellationToken::new()).await.unwrap();
         let got = got.lock().unwrap();
