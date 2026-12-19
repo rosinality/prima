@@ -30,7 +30,7 @@ pub struct Cursor {
 }
 
 fn intact(r: &Record, messages: &[serde_json::Value]) -> bool {
-    r.messages <= messages.len()
+    r.messages + usize::from(r.tail.is_some()) <= messages.len()
         && serde_json::to_vec(&messages[..r.messages]).is_ok_and(|b| transcript::sha(&b) == r.prefix)
         && !r.full.is_empty()
 }
@@ -82,7 +82,7 @@ pub fn fork(home: &Path, src: &Session, at: Option<usize>, cwd: Option<&Path>) -
         if !intact(&r, &messages) {
             bail!("the conversation before that point has changed since (an edit or a compaction)");
         }
-        transcript::save(&new.transcript_path(), &messages[..r.messages])?;
+        transcript::save(&new.transcript_path(), &r.cut(&messages))?;
         let _ = std::fs::copy(new.transcript_path(), new.last_good_path());
         snapshot::truncate_records(&state, i)?;
         let line = r.journal.context("that point has no place in the journal")?;

@@ -149,6 +149,8 @@ pub struct Agent<M: Model, R: Reviewer> {
     running_call: RunningCall,
     /// Where the next report of changed files starts: the snapshot the last one ended at, within this message.
     changes_from: Option<String>,
+    /// Rewind points of messages taken mid-turn, written after the current message's own (still being taken).
+    later_records: Vec<crate::snapshot::Record>,
     /// MCP servers kept running for this session (persistent ones, and an ACP client's).
     mcp: Arc<crate::mcp_pool::Pool>,
     /// The id of the reply the model is writing: set before each request, read by an editor as the text streams.
@@ -247,6 +249,7 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
             message_meta: None,
             running_call: Default::default(),
             changes_from: None,
+            later_records: Vec::new(),
             mcp,
             reply_id: Default::default(),
             saved_sha: String::new(),
@@ -841,6 +844,10 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
         let mut ids = Vec::new();
         for q in &queued {
             let id = q.id.clone().unwrap_or_else(|| crate::journal::new_id("u"));
+            // Where this message begins, for a rewind: before it the transcript was these items, the last as it is
+            // now (the message may join it).
+            let (before, last) = (self.messages.len(), self.messages.last().cloned());
+            let journal_at = self.journal.len();
             self.push_attached(&q.attached);
             if q.person {
                 let (text, ledger_text) = self.person_text(&q.text);
@@ -851,6 +858,28 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
                 self.push_user_text(&format!("[from the agent that started you]\n{}", q.text));
             }
             self.record(crate::journal::Entry::User { text: q.text.clone(), id: Some(id.clone()), key: q.key.clone(), parent: !q.person });
+            if q.person && !self.delegated {
+                // Joined the last item (same count, or that item changed): cut before it and put it back as it was.
+                let joined = before > 0 && self.messages.get(before - 1) != last.as_ref();
+                let (messages, tail) = if joined { (before - 1, last) } else { (before, None) };
+                let prefix = transcript::sha(&serde_json::to_vec(&self.messages[..messages])?);
+                let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                let record = crate::snapshot::Record {
+                    tree: String::new(),
+                    text: q.text.lines().next().unwrap_or_default().chars().take(80).collect(),
+                    at,
+                    full: q.text.clone(),
+                    messages,
+                    prefix,
+                    journal: Some(journal_at),
+                    tail,
+                };
+                if self.pending_snap.is_some() {
+                    self.later_records.push(record);
+                } else {
+                    crate::snapshot::append_record(&self.session.state_dir(), &record)?;
+                }
+            }
             ids.push((id, q.text.clone()));
         }
         self.save()?;
@@ -933,6 +962,7 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
                 messages: before,
                 prefix,
                 journal: Some(journal_at),
+                tail: None,
             };
             let handle = self.snapshots.clone().ok().map(|s| tokio::task::spawn_blocking(move || s.take()));
             self.pending_snap = Some((handle, record));
@@ -1257,6 +1287,9 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
             }
         }
         let _ = crate::snapshot::append_record(&self.session.state_dir(), &record);
+        for later in std::mem::take(&mut self.later_records) {
+            let _ = crate::snapshot::append_record(&self.session.state_dir(), &later);
+        }
     }
 
     /// Put the files back as they were before the person's last message; each further call goes one message
@@ -1288,7 +1321,7 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
         crate::snapshot::records(&self.session.state_dir())
             .into_iter()
             .map(|r| {
-                let intact = r.messages <= self.messages.len()
+                let intact = r.messages + usize::from(r.tail.is_some()) <= self.messages.len()
                     && serde_json::to_vec(&self.messages[..r.messages]).is_ok_and(|b| transcript::sha(&b) == r.prefix);
                 (r.full.clone(), intact && !r.full.is_empty())
             })
@@ -1320,7 +1353,7 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
         self.finish_snapshot().await;
         let records = crate::snapshot::records(&self.session.state_dir());
         let Some(r) = records.get(index).cloned() else { anyhow::bail!("no such message") };
-        let intact = r.messages <= self.messages.len()
+        let intact = r.messages + usize::from(r.tail.is_some()) <= self.messages.len()
             && transcript::sha(&serde_json::to_vec(&self.messages[..r.messages])?) == r.prefix;
         if !intact || r.full.is_empty() {
             anyhow::bail!("the conversation before that message has changed since (an edit or a compaction), so it cannot be rewound there; /undo still puts the files back");
@@ -1331,7 +1364,7 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
             let (_, changed, removed) = tokio::task::spawn_blocking(move || snaps.restore(&tree)).await??;
             restored = format!("; files: {changed} restored, {removed} removed");
         }
-        self.messages.truncate(r.messages);
+        self.messages = r.cut(&self.messages);
         self.last_ctx = None;
         self.undo_steps = 0;
         self.redo.clear();

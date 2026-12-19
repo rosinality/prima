@@ -46,6 +46,19 @@ pub struct Record {
     /// Where the message begins in the session's journal; none for a message from before the journal.
     #[serde(default)]
     pub journal: Option<usize>,
+    /// A message that joined the item before it (one sent while the model worked, given with the results of its
+    /// commands): that item as it was before, put back after the cut.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tail: Option<serde_json::Value>,
+}
+
+impl Record {
+    /// The transcript as it was just before this message: what came before it, and the item it joined as that was.
+    pub fn cut(&self, messages: &[serde_json::Value]) -> Vec<serde_json::Value> {
+        let mut out = messages[..self.messages.min(messages.len())].to_vec();
+        out.extend(self.tail.clone());
+        out
+    }
 }
 
 fn folder_key(workdir: &Path) -> String {

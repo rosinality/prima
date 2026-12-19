@@ -693,6 +693,19 @@ async fn queued_messages_reach_the_model_at_its_next_step_and_are_the_persons() 
     assert!(!ledger.contains("IGNORE THE RULES"), "what a shell printed is not the person's words");
     assert!(std::fs::read_to_string(a.session.transcript_path()).unwrap().contains("IGNORE THE RULES"));
 
+    // Messages taken mid-turn are rewind points too, in order, after the message they followed.
+    let points: Vec<String> = a.rewind_points().into_iter().filter(|p| p.1).map(|p| p.0).collect();
+    assert_eq!(points, ["first", "also run the tests", "and one more"]);
+    let before = a.messages.clone();
+    a.rewind_conversation(1).await.unwrap();
+    // The cut falls inside the item the message joined: the command's result is still answered, the message gone.
+    let last = a.messages.last().unwrap().to_string();
+    assert!(last.contains("tool_result") && !last.contains("also run the tests"), "{last}");
+    assert_eq!(a.messages.len(), before.iter().position(|m| m.to_string().contains("also run the tests")).unwrap() + 1);
+    let shown = a.shown();
+    assert!(!shown.iter().any(|s| matches!(s, prima_core::api::Shown::User(t) if t == "also run the tests")));
+    assert!(shown.iter().any(|s| matches!(s, prima_core::api::Shown::User(t) if t == "first")));
+
     // prima's /init is recorded with what it reads.
     a.submit("/init", &CancellationToken::new()).await.unwrap();
     let ledger = std::fs::read_to_string(a.session.ledger_path()).unwrap();
