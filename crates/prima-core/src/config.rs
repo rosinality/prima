@@ -37,6 +37,10 @@ pub struct SandboxConfig {
     pub deny_read: Vec<String>,
     /// Let sandboxed commands talk to servers on localhost (test servers, dev databases).
     pub allow_localhost: bool,
+    /// Hosts sandboxed commands may reach, through prima's proxy (HTTP and HTTPS, ports 80 and 443): a name, or
+    /// `*.domain` for a domain and its subdomains. Empty by default: each one listed is a way out of the sandbox
+    /// that no one reviews.
+    pub allow_hosts: Vec<String>,
 }
 
 impl Default for SandboxConfig {
@@ -49,6 +53,7 @@ impl Default for SandboxConfig {
                 .map(String::from)
                 .to_vec(),
             allow_localhost: true,
+            allow_hosts: Vec::new(),
         }
     }
 }

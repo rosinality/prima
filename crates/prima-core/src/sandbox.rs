@@ -33,6 +33,9 @@ pub struct Paths {
     pub context_dir: PathBuf,
     pub state_dir: PathBuf,
     pub prima_home: PathBuf,
+    /// The port of prima's proxy for listed hosts (netproxy.rs), when there is one: the only way out of a
+    /// contained command's sandbox.
+    pub proxy_port: Option<u16>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,14 +78,19 @@ fn bwrap_path() -> &'static str {
 }
 
 /// What the prompt says about the sandbox's network (and, on Linux, background jobs).
-pub fn network_note(cfg: &SandboxConfig) -> &'static str {
-    match kind() {
-        Some(Kind::Bubblewrap) => {
-            "no network (a private loopback only, not the host's localhost), background jobs end when their command does"
-        }
+pub fn network_note(cfg: &SandboxConfig) -> String {
+    let base = match kind() {
+        Some(Kind::Bubblewrap) => "no network (a private loopback only, not the host's localhost)",
         _ if cfg.allow_localhost => "no network apart from localhost",
         _ => "no network",
+    };
+    if cfg.allow_hosts.is_empty() {
+        return base.to_string();
     }
+    format!(
+        "{base}, except through prima's proxy (HTTP_PROXY and HTTPS_PROXY are set) to these hosts, on ports 80 and 443: {}",
+        cfg.allow_hosts.join(", ")
+    )
 }
 
 fn canon(p: &Path) -> PathBuf {
@@ -114,6 +122,10 @@ pub fn profile_text(kind: Profile, paths: &Paths, cfg: &SandboxConfig) -> String
     match kind {
         Profile::Contained => {
             s.push_str("(deny network*)\n");
+            // The proxy for listed hosts: its port alone.
+            if let Some(p) = paths.proxy_port {
+                s.push_str(&format!("(allow network-outbound (remote ip \"localhost:{p}\"))\n"));
+            }
             if cfg.allow_localhost {
                 s.push_str("(allow network* (remote ip \"localhost:*\"))\n(allow network* (local ip \"localhost:*\"))\n");
             }
@@ -206,11 +218,21 @@ pub fn init_main(args: &[String]) -> ! {
             libc::close(fd);
         }
     };
-    let Some(prog) = args.get(1) else {
+    // `--proxy=FD:PORT`: listen on the sandbox's loopback and hand connections to prima over FD.
+    let mut args = &args[1..];
+    if let Some((fd, port)) = args.first().and_then(|a| a.strip_prefix("--proxy=")).and_then(|v| v.split_once(':')) {
+        if let (Ok(fd), Ok(port)) = (fd.parse::<i32>(), port.parse::<u16>()) {
+            // SAFETY: fcntl on the descriptor we were given: the command does not get it.
+            unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+            crate::netproxy::hand_over(fd, port);
+        }
+        args = &args[1..];
+    }
+    let Some(prog) = args.first() else {
         report(127);
         std::process::exit(127)
     };
-    let pid = match std::process::Command::new(prog).args(&args[2..]).spawn() {
+    let pid = match std::process::Command::new(prog).args(&args[1..]).spawn() {
         Ok(c) => c.id() as i32,
         Err(e) => {
             eprintln!("prima: cannot run {prog}: {e}");
@@ -417,8 +439,12 @@ pub fn argv(kind: Profile, paths: &Paths, cfg: &SandboxConfig, command: &str) ->
             v.extend(bwrap_args(kind, paths, cfg, unsafe { libc::getuid() }));
             match init_exe() {
                 Some(init) => {
-                    // Our init as PID 1, so that what the command leaves running lives on (see init_main).
+                    // Our init as PID 1, so that what the command leaves running lives on (see init_main); with the
+                    // proxy, it also hands the sandbox's connections to prima.
                     v.extend(["--as-pid-1".into(), "--".into(), init.display().to_string(), INIT_ARG.into(), STATUS_FD.to_string()]);
+                    if kind == Profile::Contained && paths.proxy_port.is_some() {
+                        v.push(format!("--proxy={}:{}", crate::netproxy::PROXY_FD, crate::netproxy::LINUX_PORT));
+                    }
                 }
                 None => v.push("--".into()),
             }
@@ -450,6 +476,7 @@ mod tests {
             context_dir: r.join("home/sessions/s/context"),
             state_dir: r.join("home/sessions/s/state"),
             prima_home: r.join("home"),
+            proxy_port: None,
         };
         for d in [&paths.workdir, &paths.context_dir, &paths.state_dir] {
             std::fs::create_dir_all(d).unwrap();
@@ -464,7 +491,7 @@ mod tests {
     }
 
     fn run(kind: Profile, f: &Fixture, cmd: &str) -> (bool, String) {
-        let cfg = SandboxConfig { writable_roots: vec![], deny_read: vec![], allow_localhost: false };
+        let cfg = SandboxConfig { writable_roots: vec![], deny_read: vec![], allow_localhost: false, allow_hosts: vec![] };
         let a = argv(kind, &f.paths, &cfg, cmd);
         let mut c = Command::new(&a[0]);
         c.args(&a[1..]).current_dir(&f.paths.workdir);
@@ -610,7 +637,7 @@ mod tests {
     #[test]
     fn bwrap_hides_state_and_key_last_and_contains_the_network() {
         let f = fixture();
-        let cfg = SandboxConfig { writable_roots: vec![], deny_read: vec![], allow_localhost: true };
+        let cfg = SandboxConfig { writable_roots: vec![], deny_read: vec![], allow_localhost: true, allow_hosts: vec![] };
         let a = bwrap_args(Profile::Contained, &f.paths, &cfg, 501);
         let pos = |x: &str| a.iter().position(|s| s == x).unwrap_or_else(|| panic!("{x} missing in {a:?}"));
         let state = f.paths.state_dir.to_string_lossy().into_owned();
@@ -675,7 +702,7 @@ mod tests {
             return eprintln!("no sandbox on this system; skipped");
         }
         let f = fixture();
-        let cfg = SandboxConfig { writable_roots: vec![], deny_read: vec![], allow_localhost: false };
+        let cfg = SandboxConfig { writable_roots: vec![], deny_read: vec![], allow_localhost: false, allow_hosts: vec![] };
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let out = rt.block_on(crate::bash::run(
             crate::bash::Run {
@@ -691,6 +718,7 @@ mod tests {
                 broker: None,
                 on_output: None,
                 hold: None,
+                proxy: None,
             },
             &tokio_util::sync::CancellationToken::new(),
         ))

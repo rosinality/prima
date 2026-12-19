@@ -163,6 +163,25 @@ How a sandboxed command is kept in, and what that changes compared with macOS:
   job (`nohup … &`) therefore ends when its command does (use a long `timeout_s` instead).
 - The seccomp program is written for x86-64 and arm64; elsewhere prima offers no sandbox.
 
+### Hosts the sandbox may reach
+
+By default a sandboxed command has no network; anything that needs one asks to leave the sandbox and is reviewed.
+`[sandbox] allow_hosts` names hosts it may reach without that, through a proxy in prima's own process:
+
+```toml
+[sandbox]
+allow_hosts = ["crates.io", "*.crates.io", "pypi.org", "files.pythonhosted.org"]
+```
+
+A name is that host; `*.domain` is the domain and its subdomains. Commands get `HTTP_PROXY` and `HTTPS_PROXY`, so
+curl, cargo, pip, npm and git over HTTPS use it, and the sandbox lets them reach the proxy and nothing else. The
+proxy takes HTTPS (CONNECT) and plain HTTP to a listed name on port 80 or 443; it refuses IP addresses, resolves the
+name itself, refuses one that leads to this machine or a private network, and connects to the address it checked.
+On macOS it listens on a port of its own on 127.0.0.1; on Linux, where the sandbox has a network of its own, prima's
+init inside the sandbox hands each connection to it. The model is told which hosts it can reach. The list is empty
+by default, and it is set only in `~/.prima/config.toml`: each host is a way out that no one reviews, and some (a
+code host, a paste site) take uploads. MCP servers started inside the sandbox do not use it.
+
 ## Modes
 
 | Mode | Sandboxed commands | Commands with `escalate: true` |
@@ -196,6 +215,7 @@ max_cost_usd = 10.0
 writable_roots = ["~/.cache", "~/Library/Caches", "~/.cargo/registry", "~/.cargo/git", "~/.npm"]
 deny_read = ["~/.ssh", "~/.aws", "~/.gnupg", "~/.config/gh", "~/.docker", "~/.kube", "~/.netrc"]
 allow_localhost = true        # macOS only
+allow_hosts = []              # hosts sandboxed commands may reach through prima's proxy (see below)
 
 [rules]
 deny = ["git push --force*", "* | sh"]        # refused, sandboxed or not; * matches anything

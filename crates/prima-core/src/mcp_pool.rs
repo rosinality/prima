@@ -300,7 +300,7 @@ mod tests {
     async fn a_url_server_is_not_reached_from_inside_the_sandbox_and_per_call_ones_are_handed_back() {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("mcp.toml"), "[web]\nurl = \"http://127.0.0.1:9/mcp\"\npersistent = true\n\n[plain]\ncommand = \"true\"\n").unwrap();
-        let paths = Paths { workdir: d.path().into(), context_dir: d.path().join("c"), state_dir: d.path().join("s"), prima_home: d.path().into() };
+        let paths = Paths { workdir: d.path().into(), context_dir: d.path().join("c"), state_dir: d.path().join("s"), prima_home: d.path().into(), proxy_port: None };
         let pool = Pool::new(d.path().into(), paths, SandboxConfig::default(), vec![]);
         let r = pool.handle(&json!({"op": "mcp", "action": "tools", "server": "web"}), Profile::Contained, None).await;
         assert_eq!(r["status"], "error");

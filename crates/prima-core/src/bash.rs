@@ -82,6 +82,8 @@ pub struct Run<'a> {
     pub on_output: Option<OutputFn>,
     /// Set while the command waits on the person (a question it asked): its timeout does not run out meanwhile.
     pub hold: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// The proxy for listed hosts (with `paths.proxy_port`): a contained command reaches the network through it.
+    pub proxy: Option<std::sync::Arc<crate::netproxy::Rules>>,
 }
 
 pub type OutputFn = std::sync::Arc<dyn Fn(&[u8]) + Send + Sync>;
@@ -128,6 +130,18 @@ pub async fn run(r: Run<'_>, cancel: &CancellationToken) -> Result<Outcome> {
         .env("PRIMA_SESSION", r.session_dir)
         .env("PRIMA_HOME", &r.paths.prima_home)
         .envs((r.profile == Profile::Contained).then_some(("PRIMA_SANDBOXED", "1")))
+        // The listed hosts, through prima's proxy; everything else stays out of reach.
+        .envs(
+            r.paths
+                .proxy_port
+                .filter(|_| r.profile == Profile::Contained && r.proxy.is_some())
+                .map(|p| {
+                    let url = format!("http://127.0.0.1:{p}");
+                    ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"].map(|k| (k.to_string(), url.clone())).into_iter().chain([("NO_PROXY".to_string(), String::new()), ("no_proxy".to_string(), String::new())])
+                })
+                .into_iter()
+                .flatten(),
+        )
         .stdin(Stdio::null())
         .stdout(Stdio::from(out))
         .stderr(Stdio::from(err))
@@ -142,6 +156,17 @@ pub async fn run(r: Run<'_>, cancel: &CancellationToken) -> Result<Outcome> {
         Some(f)
     } else {
         None
+    };
+    // Linux: the sandbox's init hands connections to the proxy over a socket pair, its end at PROXY_FD.
+    // Held until the command has started (it gets a copy); then the proxy keeps the other end.
+    let _handed = match (&r.proxy, argv.iter().any(|a| a.starts_with("--proxy="))) {
+        (Some(rules), true) => {
+            let (ours, theirs) = std::os::unix::net::UnixStream::pair()?;
+            moves.push((std::os::fd::AsRawFd::as_raw_fd(&theirs), crate::netproxy::PROXY_FD));
+            crate::netproxy::serve_handed(rules.clone(), ours);
+            Some(theirs)
+        }
+        _ => None,
     };
     let pipes = match &r.broker {
         Some(_) => Some(crate::broker::Pipes::new()?),
@@ -282,6 +307,7 @@ mod tests {
             context_dir: d.join("ctx"),
             state_dir: d.join("state"),
             prima_home: d.join("home"),
+            proxy_port: None,
         }
     }
 
@@ -302,6 +328,7 @@ mod tests {
             broker: None,
             on_output: None,
             hold: None,
+            proxy: None,
         };
         run(r, &CancellationToken::new()).await.unwrap()
     }
@@ -344,6 +371,7 @@ mod tests {
                 broker: Some(std::sync::Arc::new(Echo)),
                 on_output: None,
                 hold: None,
+                proxy: None,
             };
             let o = run(r, &CancellationToken::new()).await.unwrap();
             assert_eq!(o.exit_code, Some(0), "{profile:?}: {}", o.shown);
@@ -373,6 +401,7 @@ mod tests {
                 g.lock().unwrap().push((start.elapsed().as_secs_f64(), String::from_utf8_lossy(b).into()))
             })),
             hold: None,
+            proxy: None,
         };
         run(r, &CancellationToken::new()).await.unwrap();
         let got = got.lock().unwrap();

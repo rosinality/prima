@@ -19,6 +19,7 @@ pub mod ledger;
 pub mod mcp;
 pub mod mcp_pool;
 pub mod meter;
+pub mod netproxy;
 pub mod openai;
 pub mod provider;
 pub mod sandbox;

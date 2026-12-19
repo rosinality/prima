@@ -180,7 +180,7 @@ fn secret_envs_of(cfg: &Config) -> Vec<String> {
 }
 
 fn paths_for(session: &Session, workdir: &std::path::Path, home: &std::path::Path) -> Paths {
-    Paths { workdir: workdir.to_path_buf(), context_dir: session.context_dir(), state_dir: session.state_dir(), prima_home: home.to_path_buf() }
+    Paths { workdir: workdir.to_path_buf(), context_dir: session.context_dir(), state_dir: session.state_dir(), prima_home: home.to_path_buf(), proxy_port: None }
 }
 
 /// The command running now (its tool call id) and what cancels it alone.
@@ -216,6 +216,9 @@ pub struct Agent<M: Model, R: Reviewer> {
     changes_from: Option<String>,
     /// Rewind points of messages taken mid-turn, written after the current message's own (still being taken).
     later_records: Vec<crate::snapshot::Record>,
+    /// The proxy for the hosts the person listed (`[sandbox] allow_hosts`): its rules and the port commands reach
+    /// it at. None when none are listed.
+    proxy: Option<(Arc<crate::netproxy::Rules>, u16)>,
     /// MCP servers kept running for this session (persistent ones, and an ACP client's).
     mcp: Arc<crate::mcp_pool::Pool>,
     /// The id of the reply the model is writing: set before each request, read by an editor as the text streams.
@@ -285,7 +288,7 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
             .replace("{transcript_path}", &session.transcript_path().display().to_string())
             .replace("{context_dir}", &session.context_dir().display().to_string())
             .replace("{outputs_dir}", &session.outputs_dir().display().to_string())
-            .replace("{network}", sandbox::network_note(&cfg.sandbox))
+            .replace("{network}", &sandbox::network_note(&cfg.sandbox))
             .replace("{image_block}", model.dialect().image_block());
         let mut gate = Gate::new(&cfg, sandbox::available(), meta.counters);
         // Listing an MCP server's tools starts a server the person set up and reads its tool list: no review.
@@ -320,6 +323,7 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
             running_call: Default::default(),
             changes_from: None,
             later_records: Vec::new(),
+            proxy: None,
             mcp,
             reply_id: Default::default(),
             saved_sha: String::new(),
@@ -355,6 +359,15 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
                 a.workdir.display(),
                 was.display()
             ));
+        }
+        if !a.cfg.sandbox.allow_hosts.is_empty() {
+            let rules = crate::netproxy::Rules::new(&a.cfg.sandbox.allow_hosts);
+            // macOS: a listener on 127.0.0.1; Linux: the sandbox's init hands connections over (netproxy.rs).
+            let port = match sandbox::kind() {
+                Some(sandbox::Kind::Bubblewrap) => Some(crate::netproxy::LINUX_PORT),
+                _ => crate::netproxy::listen(rules.clone()).ok(),
+            };
+            a.proxy = port.map(|p| (rules, p));
         }
         a.snapshots = crate::snapshot::Snapshots::new(&a.home, &a.workdir, &a.session.id);
         a.save()?;
@@ -1318,6 +1331,7 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
                     context_dir: self.session.context_dir(),
                     state_dir: self.session.state_dir(),
                     prima_home: self.home.clone(),
+                    proxy_port: self.proxy.as_ref().map(|p| p.1),
                 };
                 let out = self.session.outputs_dir().join(format!("{:04}-{k}.txt", self.meter.totals.turn));
                 let secret_envs = secret_envs_of(&self.cfg);
@@ -1347,6 +1361,7 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
                         delegated: self.delegated,
                     })),
                     hold: Some(hold.clone()),
+                    proxy: self.proxy.as_ref().map(|p| p.0.clone()),
                     on_output: Some({
                         let (events, id) = (self.events.clone(), id.clone());
                         std::sync::Arc::new(move |b: &[u8]| events(Event::Output { id: id.clone(), data: b.to_vec() }))

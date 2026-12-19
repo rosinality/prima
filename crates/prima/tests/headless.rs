@@ -2062,3 +2062,30 @@ fn an_mcp_servers_question_reaches_the_person_through_prima() {
     let ledger = std::fs::read_to_string(home.join("sessions").join(&sid).join("state/ledger.jsonl")).unwrap();
     assert!(ledger.contains("[answering the agent's question: The MCP server asker asks: How many?"), "{ledger}");
 }
+
+#[test]
+fn sandboxed_commands_reach_listed_hosts_only_through_the_proxy() {
+    if !prima_core::sandbox::available() {
+        return eprintln!("no sandbox on this system; skipped");
+    }
+    let probe = r#"for u in http://notlisted.test/ http://1.1.1.1/ http://localhost/; do echo "== $u"; curl -s -m 5 --proxy "$HTTP_PROXY" "$u"; echo; done; echo "== direct"; curl -s -m 3 --noproxy '*' http://example.com/ >/dev/null && echo direct-reached || echo direct-blocked; echo "proxy=$HTTP_PROXY""#;
+    let (port, seen) = serve(move |body, _| {
+        if body["messages"].to_string().contains("tool_result") {
+            return sse(&[json!({"type": "text", "text": "done"})], "end_turn");
+        }
+        sse(&[json!({"type": "tool_use", "id": "n1", "input": {"command": probe, "timeout_s": 60}})], "tool_use")
+    });
+    let (_root, home, work) = setup(port);
+    let cfg = std::fs::read_to_string(home.join("config.toml")).unwrap();
+    std::fs::write(home.join("config.toml"), format!("{cfg}[sandbox]\nallow_localhost = false\nallow_hosts = [\"localhost\", \"*.example.org\"]\n")).unwrap();
+    let out = prima(&home, &work, "probe the network");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let seen = seen.lock().unwrap();
+    let first = seen[0].body.to_string();
+    assert!(first.contains("except through prima's proxy") && first.contains("*.example.org"), "the model is told");
+    let r = seen.last().unwrap().body["messages"].as_array().unwrap().last().unwrap().to_string();
+    assert!(r.contains("notlisted.test is not in the sandbox's allow_hosts"), "{r}");
+    assert!(r.contains("1.1.1.1 is an address, not a name"), "{r}");
+    assert!(r.contains("localhost leads to this machine or a private network"), "{r}");
+    assert!(r.contains("direct-blocked") && r.contains("proxy=http://127.0.0.1:"), "{r}");
+}
