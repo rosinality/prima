@@ -70,7 +70,7 @@ pub fn body(req: &Request<'_>, base: &str) -> Value {
     if h.contains("generativelanguage.googleapis.com")
         || ["gemini-", "gpt-", "o3", "o4", "grok-4", "qwen3", "deepseek-v4"].iter().any(|p| slug.starts_with(p))
     {
-        body["reasoning_effort"] = json!(effort3(req.effort));
+        body["reasoning_effort"] = json!(gemini_effort(slug, req.effort).unwrap_or_else(|| effort3(req.effort)));
     }
     if let Some(schema) = req.json_schema {
         body["response_format"] =
@@ -116,6 +116,12 @@ pub struct Assembler {
     refused: bool,
     usage: Value,
     done: bool,
+}
+
+/// Gemini 4 Neon and Hydrogen take `xhigh` (Carbon does not; `minimal` and `none` are refused by all of them).
+fn gemini_effort(slug: &str, effort: &str) -> Option<&'static str> {
+    let xhigh = ["gemini-4-neon", "gemini-4-hydrogen"].iter().any(|m| slug.starts_with(m));
+    (xhigh && matches!(effort, "xhigh" | "max")).then_some("xhigh")
 }
 
 /// Merge streamed fields into a tool call, keeping vendor fields (Gemini's thought signature) whole.
@@ -403,8 +409,12 @@ mod tests {
         assert!(m[2].get("reasoning_content").is_none());
         assert_eq!(m[2]["content"], "");
         assert_eq!(m[2]["tool_calls"][0]["extra_content"]["google"]["thought_signature"], "SIG");
-        assert_eq!(b["reasoning_effort"], "high");
+        assert_eq!(b["reasoning_effort"], "xhigh", "Neon takes xhigh");
         assert!(b.get("fallbacks").is_none());
+        for (model, effort, sent) in [("gemini-4-carbon", "xhigh", "high"), ("gemini-4-hydrogen", "max", "xhigh"), ("gemini-4-neon", "minimal", "low")] {
+            let req = Request { model, effort, ..req };
+            assert_eq!(body(&req, GEMINI_BASE)["reasoning_effort"], sent, "{model} {effort}");
+        }
     }
 
     #[test]

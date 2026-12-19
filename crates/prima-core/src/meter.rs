@@ -9,7 +9,8 @@ use crate::api::Usage;
 
 /// USD per million tokens: input, cache read, cache write, output; the second set applies to a whole request
 /// whose input is above the threshold (OpenAI bills those at long-context rates). Anthropic list prices from the
-/// Claude API docs (2026-11-03); OpenAI and Gemini from Freehand's table (read 2026-10).
+/// Claude API docs (2026-11-03); OpenAI from Freehand's table (read 2026-10); Gemini from
+/// aistudio.google.com/docs/pricing (read 2026-12-19, standard tier).
 pub type Rates = [f64; 4];
 
 #[allow(clippy::type_complexity)]
@@ -32,7 +33,8 @@ pub fn price(model: &str) -> Option<(Rates, Option<(u64, Rates)>)> {
         _ if m.starts_with("gpt-6-luna") => gpt([0.10, 0.01, 0.125, 0.50], [0.20, 0.02, 0.25, 0.75]),
         _ if m.starts_with("gemini-4-neon") => flat([3.0, 0.15, 3.0, 15.0]),
         _ if m.starts_with("gemini-4-hydrogen") => flat([1.5, 0.075, 1.5, 7.5]),
-        _ if m.starts_with("gemini-4-carbon") || m.starts_with("gemini-4-argon") => flat([2.0, 0.10, 2.0, 10.0]),
+        // Argon is retired: since 2026-12-15 its requests go to Carbon, at Carbon's price.
+        _ if m.starts_with("gemini-4-carbon") || m.starts_with("gemini-4-argon") => flat([4.0, 0.20, 4.0, 20.0]),
         _ => return None,
     })
 }
