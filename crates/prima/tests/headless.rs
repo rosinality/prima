@@ -961,6 +961,10 @@ fn background_api_hooked(parent_cmds: Vec<String>, hook: impl Fn(&Value) + Send 
         let last = msgs.last().unwrap().to_string();
         let calls = body["messages"].to_string().matches("\"tool_use\"").count();
         if first.contains("JOB:") {
+            // `OUT` asks once to run something outside the sandbox.
+            if last.contains("JOB: OUT") && !last.contains("tool_result") {
+                return sse(&[json!({"type": "tool_use", "id": format!("o{calls}"), "input": {"command": "echo out > ../child-out.txt", "escalate": true}})], "tool_use");
+            }
             // A subagent: `SLOW` runs a slow command once; otherwise it answers what it was last told.
             if last.contains("SLOW") && !last.contains("tool_result") {
                 return sse(&[json!({"type": "tool_use", "id": format!("s{calls}"), "input": {"command": "sleep 4; touch late-sub.txt"}})], "tool_use");
@@ -1227,11 +1231,48 @@ impl Schema {
         assert!(errors.is_empty(), "{what} is not a valid {def}: {errors:#?}\n{v:#}");
     }
 
+    /// The properties *def* declares, through its allOf/anyOf branches.
+    fn props(&self, def: &str) -> std::collections::HashSet<String> {
+        let d = &self.0["$defs"][def];
+        let mut out: std::collections::HashSet<String> = d["properties"].as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
+        for k in ["allOf", "anyOf", "oneOf"] {
+            for b in d[k].as_array().into_iter().flatten() {
+                if let Some(r) = b["$ref"].as_str() {
+                    out.extend(self.props(r.trim_start_matches("#/$defs/")));
+                }
+                out.extend(b["properties"].as_object().into_iter().flat_map(|o| o.keys().cloned()));
+                for bb in b["allOf"].as_array().into_iter().flatten() {
+                    if let Some(r) = bb["$ref"].as_str() {
+                        out.extend(self.props(r.trim_start_matches("#/$defs/")));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Stricter than the schema, whose unions end in an open "other" branch: the update's kind is one the schema
+    /// names, and each of its fields is one that kind declares.
+    fn check_known(&self, update: &Value) {
+        let kind = update["sessionUpdate"].as_str().unwrap();
+        let variant = self.0["$defs"]["SessionUpdate"]["anyOf"].as_array().unwrap().iter()
+            .find(|b| b["properties"]["sessionUpdate"]["const"] == kind)
+            .unwrap_or_else(|| panic!("{kind} is not an update the schema knows"));
+        let def = variant["allOf"][0]["$ref"].as_str().unwrap().trim_start_matches("#/$defs/");
+        let props = self.props(def);
+        for k in update.as_object().unwrap().keys().filter(|k| *k != "sessionUpdate") {
+            assert!(props.contains(k), "{kind} has no field {k} ({def} declares {props:?}): {update}");
+        }
+    }
+
     /// Every message prima sent: notifications, its requests to the client, and its answers to *calls* (id → method).
     fn check_all(&self, seen: &[Value], calls: &std::collections::HashMap<u64, String>) {
         for m in seen {
             match m["method"].as_str() {
-                Some("session/update") => self.check("UpdateSessionNotification", &m["params"], "an update"),
+                Some("session/update") => {
+                    self.check("UpdateSessionNotification", &m["params"], "an update");
+                    self.check_known(&m["params"]["update"]);
+                }
                 Some("session/request_permission") => self.check("RequestPermissionRequest", &m["params"], "a permission request"),
                 Some("$/cancel_request") => self.check("CancelRequestNotification", &m["params"], "a cancel"),
                 Some(other) => panic!("prima sent {other}"),
@@ -1297,6 +1338,14 @@ impl Acp2 {
         self.acp.until(is)
     }
 
+    /// The first message matching *f* from message *from* on, whether already read or still to come.
+    fn message_since(&mut self, from: usize, f: impl Fn(&Value) -> bool) -> Value {
+        if let Some(v) = self.acp.seen[from.min(self.acp.seen.len())..].iter().find(|v| f(v)) {
+            return v.clone();
+        }
+        self.acp.until(f)
+    }
+
     /// The session going idle after message *from*.
     fn idle_since(&mut self, from: usize) -> Value {
         self.update_since(from, |u| u["state"] == "idle")
@@ -1332,9 +1381,16 @@ fn an_editor_speaks_acp_2_with_prima() {
     let (_root, home, work) = setup(port);
     let schema = Schema::load();
 
-    // Nothing before initialize.
+    // Nothing before initialize; initialize again with the same version is answered (a reloaded web page), with
+    // another refused.
     let mut early = Acp::start(&home, &[]);
     let r = early.call(1, "session/list", json!({}));
+    assert_eq!(r["error"]["code"], -32600, "{r}");
+    let v1 = json!({"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "t", "version": "1"}});
+    assert_eq!(early.call(2, "initialize", v1.clone())["result"]["protocolVersion"], 1);
+    assert!(early.call(3, "_prima/sessions", json!({})).get("error").is_none());
+    assert_eq!(early.call(4, "initialize", v1)["result"]["protocolVersion"], 1, "a page reload");
+    let r = early.call(5, "initialize", json!({"protocolVersion": 2, "info": {"name": "t", "version": "1"}}));
     assert_eq!(r["error"]["code"], -32600, "{r}");
     drop(early);
 
@@ -1444,6 +1500,10 @@ fn the_acp_2_schema_check_rejects_what_it_should() {
         let r = std::panic::catch_unwind(|| schema.check("UpdateSessionNotification", &bad, "a bad update"));
         assert!(r.is_err(), "accepted {bad}");
     }
+    // What the schema's open unions let through, the stricter check does not.
+    for bad in [json!({"sessionUpdate": "tool_call", "toolCallId": "c1"}), json!({"sessionUpdate": "notice", "severity": "info", "title": "t", "text": "x"})] {
+        assert!(std::panic::catch_unwind(|| schema.check_known(&bad)).is_err(), "accepted {bad}");
+    }
 }
 
 #[test]
@@ -1525,6 +1585,7 @@ fn acp_2_shows_subagents_as_their_own_sessions() {
     let child = announced["params"]["update"]["sessionId"].as_str().unwrap().to_string();
     assert_ne!(child, sid);
     let task = c.update_since(at, |u| u["sessionUpdate"] == "session_message");
+    let task_id = task["params"]["update"]["messageId"].as_str().unwrap().to_string();
     assert_eq!(task["params"]["sessionId"], child.as_str());
     assert_eq!(task["params"]["update"]["senderSessionId"], sid.as_str());
     assert!(task["params"]["update"]["content"][0]["text"].as_str().unwrap().contains("JOB: SLOW"));
@@ -1548,11 +1609,133 @@ fn acp_2_shows_subagents_as_their_own_sessions() {
         .map(|v| (v["params"]["sessionId"].as_str().unwrap().to_string(), v["params"]["update"].clone())).collect();
     let at = |f: &dyn Fn(&(String, Value)) -> bool| seen.iter().position(f).unwrap_or_else(|| panic!("{seen:#?}"));
     let announce = at(&|(s, u)| s == &sid && u["sessionUpdate"] == "subagent_update" && u["sessionId"] == child.as_str());
-    let child_history = at(&|(s, u)| s == &child && u["sessionUpdate"] == "user_message");
+    let child_history = at(&|(s, u)| s == &child && u["sessionUpdate"] == "session_message" && u["messageId"] == task_id.as_str() && u["senderSessionId"] == sid.as_str());
     let child_done = at(&|(s, u)| s == &child && u["sessionUpdate"] == "replay_complete");
     let parent_done = at(&|(s, u)| s == &sid && u["sessionUpdate"] == "replay_complete");
     assert!(announce < child_history && child_history < child_done && child_done < parent_done, "{announce} {child_history} {child_done} {parent_done}");
     let r = c.call("session/resume", json!({"sessionId": child, "cwd": work}));
-    assert_eq!(r["error"]["code"], -32002, "a subagent's session is resumed through its parent: {r}");
+    assert_eq!(r["error"]["code"], -32602, "a subagent's session is resumed through its parent: {r}");
+    schema.check_all(&c.acp.seen, &c.calls);
+}
+
+#[test]
+fn acp_2_edges_errors_compaction_cancels_closes_and_wakes() {
+    if !prima_core::sandbox::available() {
+        return eprintln!("no sandbox on this system; skipped");
+    }
+    let (port, seen_requests) = serve(|body, _| {
+        if body["system"].to_string().contains("You summarize the earlier part") {
+            return sse(&[json!({"type": "text", "text": "## Summary: two replies"})], "end_turn");
+        }
+        // The newest block: after an empty reply the next message joins the same user turn.
+        let last = body["messages"].as_array().unwrap().last().unwrap()["content"].as_array().and_then(|c| c.last().cloned()).unwrap_or_default().to_string();
+        if last.contains("tool_result") {
+            return sse(&[json!({"type": "text", "text": "after"})], "end_turn");
+        }
+        if last.contains("say nothing") {
+            return sse(&[], "end_turn");
+        }
+        if last.contains("two parts") {
+            return sse(&[json!({"type": "text", "text": "part one"}), json!({"type": "tool_use", "id": "x1", "input": {"command": "true"}}), json!({"type": "text", "text": "part two"})], "tool_use");
+        }
+        if last.contains("outside please") {
+            return sse(&[json!({"type": "tool_use", "id": "e9", "input": {"command": "echo out > ../never.txt", "escalate": true}})], "tool_use");
+        }
+        if last.contains("take your time") {
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+        }
+        sse(&[json!({"type": "text", "text": format!("ok {}", "x".repeat(400))})], "end_turn")
+    });
+    let (_root, home, work) = setup(port);
+    let cfg = std::fs::read_to_string(home.join("config.toml")).unwrap();
+    std::fs::write(home.join("config.toml"), format!("{cfg}[compaction]\nenabled = true\nthreshold_tokens = 300\nkeep_recent_tokens = 10\n")).unwrap();
+    let schema = Schema::load();
+    let mut c = Acp2::start(&home, &["--mode", "ask"]);
+    let sid = c.call("session/new", json!({"cwd": work}))["result"]["sessionId"].as_str().unwrap().to_string();
+    let prompt = |c: &mut Acp2, t: &str| c.send("session/prompt", json!({"sessionId": sid, "prompt": [{"type": "text", "text": t}]}));
+
+    // An empty reply: the turn ends in error, with the error.
+    let at = c.mark();
+    prompt(&mut c, "say nothing");
+    let idle = c.idle_since(at);
+    assert_eq!(idle["params"]["update"]["stopReason"], "error");
+    assert!(idle["params"]["update"]["error"]["message"].as_str().unwrap().contains("empty reply"), "{idle}");
+
+    // Two text blocks in one reply are two messages, also when replayed.
+    let at = c.mark();
+    prompt(&mut c, "two parts");
+    c.idle_since(at);
+
+    // The context grows past the threshold: compaction is reported, with its summary.
+    for _ in 0..2 {
+        let at = c.mark();
+        prompt(&mut c, &format!("go on {}", "y".repeat(8000)));
+        c.idle_since(at);
+    }
+    let done = c.updates(&sid).into_iter().find(|u| u["sessionUpdate"] == "compaction_update" && u["status"] == "completed").unwrap_or_else(|| panic!("a compaction: {:#?}", c.updates(&sid).iter().filter(|u| matches!(u["sessionUpdate"].as_str(), Some("notice" | "usage_update" | "compaction_update"))).collect::<Vec<_>>()));
+    assert!(done["summary"][0]["text"].as_str().unwrap().contains("two replies"));
+    assert!(c.updates(&sid).iter().any(|u| u["sessionUpdate"] == "compaction_update" && u["status"] == "in_progress"));
+
+    // A cancel while the person is being asked withdraws the question; the command does not run.
+    let at = c.mark();
+    prompt(&mut c, "outside please");
+    let ask = c.acp.until(|v| v["method"] == "session/request_permission");
+    c.acp.send(json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": sid}}));
+    let withdrawn = c.acp.until(|v| v["method"] == "$/cancel_request");
+    assert_eq!(withdrawn["params"]["requestId"], ask["id"]);
+    let idle = c.idle_since(at);
+    assert_eq!(idle["params"]["update"]["stopReason"], "cancelled");
+    assert!(!work.parent().unwrap().join("never.txt").exists());
+
+    // Closing with a prompt still queued: that prompt never goes in.
+    let at = c.mark();
+    prompt(&mut c, "take your time");
+    c.update_since(at, |u| u["state"] == "running");
+    let queued = prompt(&mut c, "too late");
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert_eq!(c.call("session/close", json!({"sessionId": sid}))["result"], json!({}));
+    assert_eq!(c.answer(queued)["error"]["code"], -32800);
+    schema.check_all(&c.acp.seen, &c.calls);
+    drop(c);
+
+    let mut c = Acp2::start(&home, &[]);
+    c.call("session/resume", json!({"sessionId": sid, "cwd": work, "replayFrom": {"type": "start"}}));
+    let parts: Vec<Value> = c.updates(&sid).into_iter().filter(|u| u["sessionUpdate"] == "agent_message" && u["content"][0]["text"].as_str().is_some_and(|t| t.starts_with("part"))).collect();
+    assert_eq!(parts.len(), 2, "{parts:?}");
+    assert_ne!(parts[0]["messageId"], parts[1]["messageId"]);
+    assert!(c.updates(&sid).iter().any(|u| u["sessionUpdate"] == "compaction_update"), "the compaction is replayed");
+    schema.check_all(&c.acp.seen, &c.calls);
+    let _ = seen_requests;
+}
+
+#[test]
+fn acp_2_asks_for_a_subagent_under_its_session_and_wakes_its_idle_parent() {
+    if !prima_core::sandbox::available() {
+        return eprintln!("no sandbox on this system; skipped");
+    }
+    let exe = std::path::Path::new(env!("CARGO_BIN_EXE_prima")).canonicalize().unwrap().display().to_string();
+    let (port, seen) = background_api(vec![format!("{exe} agent start 'JOB: OUT'")]);
+    let (_root, home, work) = setup(port);
+    let schema = Schema::load();
+    let mut c = Acp2::start(&home, &["--mode", "ask"]);
+    let sid = c.call("session/new", json!({"cwd": work}))["result"]["sessionId"].as_str().unwrap().to_string();
+    let at = c.mark();
+    c.call("session/prompt", json!({"sessionId": sid, "prompt": [{"type": "text", "text": "start one"}]}));
+    // The parent's turn ends while the subagent works on: it is in the background.
+    let idle = c.idle_since(at);
+    let child = c.update_since(at, |u| u["sessionUpdate"] == "subagent_update")["params"]["update"]["sessionId"].as_str().unwrap().to_string();
+    assert_eq!(idle["params"]["update"]["background"], json!([{"type": "subagent", "sessionId": child}]), "{idle}");
+    // The subagent's command outside the sandbox is put to the person under the subagent's session.
+    let ask = c.message_since(at, |v| v["method"] == "session/request_permission");
+    assert_eq!(ask["params"]["sessionId"], child.as_str());
+    c.acp.send(json!({"jsonrpc": "2.0", "id": ask["id"], "result": {"outcome": {"outcome": "selected", "optionId": "allow"}}}));
+    // Its report wakes the idle parent, which takes it up in a turn of its own.
+    let after = c.mark();
+    c.update_since(after, |u| u["state"] == "running");
+    let idle = c.idle_since(after + 1);
+    assert_eq!(idle["params"]["update"]["stopReason"], "end_turn");
+    assert!(work.parent().unwrap().join("child-out.txt").exists());
+    let last = seen.lock().unwrap().last().unwrap().body["messages"].to_string();
+    assert!(last.contains("Subagent a1"), "the parent was given the report: {last}");
     schema.check_all(&c.acp.seen, &c.calls);
 }

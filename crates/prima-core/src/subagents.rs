@@ -633,13 +633,15 @@ impl Manager {
             me.changed();
             let result = async {
                 let (conn, sid) = me.connect(&c).await?;
-                // What it was given, for an interface that shows the subagent's own conversation.
-                (me.events)(Event::Child { session: sid.clone(), update: json!({"sessionUpdate": "_prima/task", "text": text, "fromPerson": from_person}) });
+                // What it was given, for an interface that shows the subagent's own conversation, under the id the
+                // subagent's journal keeps it by.
+                let message_id = crate::journal::new_id("u");
+                (me.events)(Event::Child { session: sid.clone(), update: json!({"sessionUpdate": "_prima/task", "text": text, "fromPerson": from_person, "messageId": message_id}) });
                 conn.notify("_prima/limits", me.limits(&c, &sid));
                 conn.request(
                     "session/prompt",
                     json!({"sessionId": sid, "prompt": [{"type": "text", "text": text}],
-                           "_meta": {"prima/from": if from_person { "person" } else { "agent" }}}),
+                           "_meta": {"prima/from": if from_person { "person" } else { "agent" }, "prima/messageId": message_id}}),
                 )
                 .await
             }

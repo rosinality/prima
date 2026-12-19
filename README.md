@@ -178,7 +178,8 @@ and sandboxed or escalated commands cannot write it.
 ```toml
 provider = "anthropic"        # or leave it out and let `model` decide
 model = "claude-opus-5-5"
-effort = "high"               # low, medium, high (xhigh, max on Claude; others take the nearest)
+effort = "high"               # low, medium, high; xhigh, max on Claude; xhigh on Gemini 4 Neon and Hydrogen;
+                               # others take the nearest
 mode = "auto"
 classifier_model = "claude-sonnet-5-5"
 max_cost_usd = 10.0
@@ -460,8 +461,15 @@ version 1 as above, and prima's own subagents and web page stay on it. In versio
   requests to run something outside the sandbox. `session/cancel` on a subagent's session pauses it. A resume
   replays each subagent's conversation after it is announced, with its own `replay_complete`; a subagent's session
   is resumed through its parent.
+- A subagent's report wakes its idle parent, which takes it up in a turn of its own; while subagents work, the
+  parent's state lists them as `background`.
 - Not taken: MCP servers and additional directories from the client (refused, as the protocol asks of an agent
-  that does not advertise them). Draft-only parts (fork, rewind, status, archive) are not implemented.
+  that does not advertise them). Not implemented: plans (prima has none), `session/options`, a client's
+  `systemPrompt`, audio prompts, and the draft-only parts (fork, rewind, status, archive).
+
+Tested by prima's own tests, which check every version 2 message against the official schema, and by
+`scripts/acp2-sdk-interop.mjs`, which drives prima with the official TypeScript SDK's experimental version 2
+client (`@agentclientprotocol/sdk` 2.15.0); not yet inside an editor.
 
 ## In a browser
 

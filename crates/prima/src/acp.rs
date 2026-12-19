@@ -272,13 +272,15 @@ impl Server {
     /// asking for 2 or newer gets 2; one asking for 1 (or 0) gets 1, as before.
     fn initialize(&self, params: &Value) -> Reply {
         use std::sync::atomic::Ordering;
-        if self.started.load(Ordering::SeqCst) {
-            return Err((-32600, "initialize must come before any other request".to_string()).into());
-        }
         let Some(asked) = params["protocolVersion"].as_u64().filter(|v| *v <= 65535) else {
             return Err((-32602, "protocolVersion must be an integer from 0 to 65535".to_string()).into());
         };
         let version = if asked >= PROTOCOL_VERSION_2 { PROTOCOL_VERSION_2 } else { PROTOCOL_VERSION };
+        // Once other requests have come, the version stays: the same one is answered again (the web page, whose
+        // every load initializes the one server), another is refused.
+        if self.started.load(Ordering::SeqCst) && version != self.version.load(Ordering::SeqCst) {
+            return Err((-32600, "initialize with another protocol version must come before any other request".to_string()).into());
+        }
         self.version.store(version, Ordering::SeqCst);
         if version == PROTOCOL_VERSION_2 {
             return Ok(crate::acp2::initialize_result());
@@ -489,6 +491,9 @@ pub(crate) async fn open(server: &Server, params: &Value, load: bool, v2: bool) 
     let (inbox, limits) = (agent.inbox(), agent.limits_handle());
     let live = Arc::new(Live { agent: Arc::new(tokio::sync::Mutex::new(agent)), cancel: Default::default(), inbox, limits, v2: state });
     sessions.lock().unwrap().insert(id.clone(), live.clone());
+    if v2 {
+        crate::acp2::wake_on_reports(out.clone(), &live, id.clone());
+    }
     Ok((id, live))
 }
 
@@ -533,7 +538,12 @@ pub(crate) async fn handle(method: &str, params: Value, server: &Server) -> Repl
             // In a subagent, a prompt is the parent agent's unless its parent says the person typed it.
             let person = !is_subagent() || params["_meta"]["prima/from"] == "person";
             let blocks_before = agent.counters().in_all;
-            let (mut status, mut reply) = agent.submit_from(&text, &attached, person, &token).await.map_err(internal)?;
+            // prima's own parent names the message, so that what it shows of the subagent and the subagent's journal agree.
+            let (mut status, mut reply) = match params["_meta"]["prima/messageId"].as_str() {
+                Some(mid) => agent.submit_message(&text, &attached, person, mid.to_string(), None, &token).await,
+                None => agent.submit_from(&text, &attached, person, &token).await,
+            }
+            .map_err(internal)?;
             // Anything queued as the turn ended is not left unread.
             while status == Status::Done {
                 match agent.continue_queued(&token).await.map_err(internal)? {

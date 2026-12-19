@@ -24,6 +24,9 @@ pub enum Entry {
         id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<String>,
+        /// The agent that started this session (a subagent's) said it, not the person.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        parent: bool,
     },
     Assistant {
         text: String,
@@ -161,7 +164,7 @@ pub fn from_shown(shown: &[Shown]) -> Vec<Entry> {
         .iter()
         .filter_map(|s| match s {
             Shown::User(t) if t.starts_with("<context>") || t.starts_with("[harness]") => None,
-            Shown::User(t) => Some(Entry::User { text: t.clone(), id: None, key: None }),
+            Shown::User(t) => Some(Entry::User { text: t.clone(), id: None, key: None, parent: false }),
             Shown::Assistant(t) => Some(Entry::Assistant { text: t.clone(), id: None }),
             Shown::Call { id, input, .. } => Some(Entry::Call { id: id.clone(), input: input.clone() }),
             Shown::Note(t) => Some(Entry::Note { text: t.clone() }),
@@ -178,14 +181,14 @@ mod tests {
     fn rewinds_hide_what_came_after_and_a_cut_line_is_skipped() {
         let d = tempfile::tempdir().unwrap();
         let j = Journal::new(d.path());
-        j.append(&Entry::User { text: "one".into(), id: None, key: None }).unwrap();
+        j.append(&Entry::User { text: "one".into(), id: None, key: None, parent: false }).unwrap();
         j.append(&Entry::Call { id: "c1".into(), input: json!({"command": "ls"}) }).unwrap();
         j.append(&Entry::Result { id: "c1".into(), output: "a b".into(), ok: true }).unwrap();
         let second = j.len();
-        j.append(&Entry::User { text: "two".into(), id: None, key: None }).unwrap();
+        j.append(&Entry::User { text: "two".into(), id: None, key: None, parent: false }).unwrap();
         j.append(&Entry::Assistant { text: "reply".into(), id: None }).unwrap();
         j.append(&Entry::Rewind { to: second }).unwrap();
-        j.append(&Entry::User { text: "two again".into(), id: None, key: None }).unwrap();
+        j.append(&Entry::User { text: "two again".into(), id: None, key: None, parent: false }).unwrap();
         std::fs::OpenOptions::new().append(true).open(d.path().join("journal.jsonl")).unwrap().write_all(b"{\"kind\":\"assis").unwrap();
         j.append(&Entry::Assistant { text: "after the cut".into(), id: None }).unwrap();
         let shown = j.shown();
@@ -216,7 +219,7 @@ mod tests {
     fn a_reset_starts_over() {
         let d = tempfile::tempdir().unwrap();
         let j = Journal::new(d.path());
-        j.append_all(&[Entry::User { text: "old".into(), id: None, key: None }, Entry::Reset, Entry::User { text: "new".into(), id: None, key: None }]).unwrap();
+        j.append_all(&[Entry::User { text: "old".into(), id: None, key: None, parent: false }, Entry::Reset, Entry::User { text: "new".into(), id: None, key: None, parent: false }]).unwrap();
         assert_eq!(j.shown(), vec![Shown::User("new".into())]);
     }
 }

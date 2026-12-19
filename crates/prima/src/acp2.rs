@@ -22,6 +22,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::acp::{Live, Out, Reply, RpcError, Server, first_line, internal, is_subagent, open, prompt_parts};
 
+/// Told when a prompt's message is in, or the error the prompt fails with.
+type Waiter = oneshot::Sender<Result<(), (i64, String)>>;
+
 /// A v2 session's state on its connection.
 pub struct V2 {
     /// The session's working directory (a permission request's `cwd`).
@@ -29,7 +32,7 @@ pub struct V2 {
     /// While a resume replays the conversation, live updates wait here (with the session each is for).
     hold: Mutex<Option<Vec<(String, Value)>>>,
     /// Prompts waiting to be answered: by message id, told when the message is in (or why it never will be).
-    waiters: Mutex<HashMap<String, oneshot::Sender<Result<(), String>>>>,
+    waiters: Mutex<HashMap<String, Waiter>>,
     /// Idempotency keys of prompts not yet in the journal, and their message ids.
     keys: Mutex<HashMap<String, String>>,
     running: AtomicBool,
@@ -51,6 +54,8 @@ pub struct V2 {
     child_messages: Mutex<HashMap<String, u64>>,
     /// The session's subagents, reached without waiting for its turn.
     pub manager: Mutex<Option<Arc<prima_core::subagents::Manager>>>,
+    /// A subagent reported: an idle session wakes to take it up.
+    reported: tokio::sync::Notify,
 }
 
 impl V2 {
@@ -70,6 +75,7 @@ impl V2 {
             children: Default::default(),
             child_messages: Default::default(),
             manager: Default::default(),
+            reported: tokio::sync::Notify::new(),
         }
     }
 
@@ -93,6 +99,22 @@ impl V2 {
 
     fn parent(&self) -> String {
         self.session.lock().unwrap().clone()
+    }
+
+    /// Subagents working while this session waits: what goes on in the background.
+    fn background(&self) -> Vec<Value> {
+        let manager = self.manager.lock().unwrap().clone();
+        manager
+            .map(|m| m.info())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|i| matches!(i.state.as_str(), "starting" | "working"))
+            .filter_map(|i| i.session.map(|s| json!({"type": "subagent", "sessionId": s})))
+            .collect()
+    }
+
+    fn reports_waiting(&self) -> bool {
+        self.manager.lock().unwrap().as_ref().is_some_and(|m| !m.reports.lock().unwrap().is_empty())
     }
 
     fn reply_id(&self) -> String {
@@ -138,6 +160,27 @@ fn state(state: &str, stop: Option<&str>, error: Option<&str>) -> Value {
 /// The terminal a command's output is shown in: one per tool call.
 fn terminal_id(tool: &str) -> String {
     format!("t-{tool}")
+}
+
+fn with_background(mut u: Value, st: &V2) -> Value {
+    let background = st.background();
+    if !background.is_empty() {
+        u["background"] = json!(background);
+    }
+    u
+}
+
+/// Wake the session whenever a subagent reports, as long as the session is open.
+pub fn wake_on_reports(out: Out, live: &Arc<Live>, session: String) {
+    let Some(st) = live.v2.clone() else { return };
+    let weak = Arc::downgrade(live);
+    tokio::spawn(async move {
+        loop {
+            st.reported.notified().await;
+            let Some(live) = weak.upgrade() else { return };
+            run_turns(out.clone(), session.clone(), live, Start::Reports).await;
+        }
+    });
 }
 
 fn tool_title(command: &str, escalate: bool) -> String {
@@ -204,8 +247,10 @@ pub fn event(out: &Out, session: &str, st: &V2, current: &Mutex<String>, e: &Eve
             let status = if cancelled { "cancelled" } else if *ok { "completed" } else { "failed" };
             json!({"sessionUpdate": "tool_call_update", "toolCallId": id, "status": status, "content": content})
         }
-        Event::Reported(id) => json!({"sessionUpdate": "notice", "severity": "info",
-            "title": format!("subagent {id} reported; its report goes with the next message")}),
+        Event::Reported(id) => {
+            st.reported.notify_one();
+            json!({"sessionUpdate": "notice", "severity": "info", "title": format!("subagent {id} reported")})
+        }
         Event::Usage { used, size, cost_usd } => usage(*used, *size, *cost_usd),
         Event::Compaction { id, status, summary } => {
             let mut u = json!({"sessionUpdate": "compaction_update", "compactionId": id, "status": status});
@@ -268,13 +313,13 @@ fn child_update(st: &V2, parent: &str, child: &str, u: &Value) -> Option<Value> 
     };
     Some(match u["sessionUpdate"].as_str()? {
         "_prima/task" => {
-            let n = current(true);
+            current(true);
             let content = json!([text(u["text"].as_str().unwrap_or_default())]);
+            let id = u["messageId"].clone();
             if u["fromPerson"] == true {
-                json!({"sessionUpdate": "user_message", "messageId": format!("{child}-u{n}"), "content": content})
+                json!({"sessionUpdate": "user_message", "messageId": id, "content": content})
             } else {
-                json!({"sessionUpdate": "session_message", "messageId": format!("{child}-u{n}"), "senderSessionId": parent,
-                       "recipientSessionId": child, "content": content})
+                json!({"sessionUpdate": "session_message", "messageId": id, "senderSessionId": parent, "recipientSessionId": child, "content": content})
             }
         }
         "agent_message_chunk" => json!({"sessionUpdate": "agent_message_chunk", "messageId": format!("{child}-a{}", current(false)), "content": u["content"]}),
@@ -422,11 +467,13 @@ fn rfc3339(t: std::time::SystemTime) -> String {
 
 /// A session's conversation from its journal, as v2's whole-message upserts, with the ids it was shown with.
 /// A decision or result patches the latest call with its id (ids can repeat).
-fn replay(out: &Out, session: &str, journal: &Journal) {
+fn replay(out: &Out, session: &str, journal: &Journal, parent: Option<&str>) {
     let mut updates: Vec<Value> = Vec::new();
     let mut calls: HashMap<String, usize> = HashMap::new();
     for (n, e) in journal.entries() {
         match e {
+            Entry::User { text: t, id, parent: true, .. } if parent.is_some() => updates.push(json!({"sessionUpdate": "session_message",
+                "messageId": id.unwrap_or_else(|| line_id(n)), "senderSessionId": parent, "recipientSessionId": session, "content": [text(&t)]})),
             Entry::User { text: t, id, .. } => updates.push(
                 json!({"sessionUpdate": "user_message", "messageId": id.unwrap_or_else(|| line_id(n)), "content": [text(&t)]}),
             ),
@@ -468,7 +515,20 @@ fn replay(out: &Out, session: &str, journal: &Journal) {
 }
 
 fn live_session(server: &Server, id: &str) -> Result<Arc<Live>, RpcError> {
+    if is_child(server, id) {
+        return Err(child_refused());
+    }
     server.sessions.lock().unwrap().get(id).cloned().ok_or_else(|| no_session(id, &format!("no session {id}")))
+}
+
+/// Whether *id* is a subagent's session shown on this connection.
+fn is_child(server: &Server, id: &str) -> bool {
+    server.sessions.lock().unwrap().values().any(|l| l.v2.as_ref().is_some_and(|st| st.children.lock().unwrap().contains_key(id)))
+}
+
+/// A request that names a subagent's session (other than a cancel): the protocol has the agent refuse it so.
+fn child_refused() -> RpcError {
+    (-32602, "that is a subagent's session: only session/cancel and the cancels of its items may name it".to_string()).into()
 }
 
 /// A prompt on its way in.
@@ -482,11 +542,19 @@ struct Prompt {
 
 /// Run what the session has to do: the prompt *first* when there is one, then whatever waits in its inbox, as long
 /// as there is something; each round ends with the session idle and why.
-async fn run_turns(out: Out, session: String, live: Arc<Live>, mut first: Option<Prompt>) {
+/// What starts a round of work: a prompt, what waits in the inbox, or subagents' reports.
+enum Start {
+    Prompt(Prompt),
+    Queued,
+    Reports,
+}
+
+async fn run_turns(out: Out, session: String, live: Arc<Live>, mut first: Start) {
     let st = live.v2.clone().unwrap();
     loop {
         let mut agent = live.agent.clone().lock_owned().await;
-        if first.is_none() && live.inbox.lock().unwrap().is_empty() {
+        let reports = matches!(first, Start::Reports) && st.reports_waiting();
+        if !matches!(first, Start::Prompt(_)) && !reports && live.inbox.lock().unwrap().is_empty() {
             return;
         }
         let token = {
@@ -495,19 +563,20 @@ async fn run_turns(out: Out, session: String, live: Arc<Live>, mut first: Option
             c.clone()
         };
         st.running.store(true, Ordering::SeqCst);
-        st.send(&out, &session, state("running", None, None));
-        let mut result = match first.take() {
-            Some(Prompt { text, attached, person, id, key }) => {
+        st.send(&out, &session, with_background(state("running", None, None), &st));
+        let mut result = match std::mem::replace(&mut first, Start::Queued) {
+            Start::Prompt(Prompt { text, attached, person, id, key }) => {
                 let r = agent.submit_message(&text, &attached, person, id.clone(), key, &token).await;
                 if let Err(e) = &r
                     && let Some(w) = st.waiters.lock().unwrap().remove(&id)
                 {
                     // It never went in: the prompt itself fails.
-                    let _ = w.send(Err(format!("{e:#}")));
+                    let _ = w.send(Err((-32603, format!("{e:#}"))));
                 }
                 r.map(Some)
             }
-            None => agent.continue_queued(&token).await,
+            Start::Reports if reports => agent.wake(&token).await.map(Some),
+            _ => agent.continue_queued(&token).await,
         };
         while let Ok(Some((Status::Done, _))) = result {
             match agent.continue_queued(&token).await {
@@ -548,7 +617,7 @@ async fn run_turns(out: Out, session: String, live: Arc<Live>, mut first: Option
                 "title": "Files changed", "kind": "edit", "status": "completed", "content": [diff]}));
         }
         st.running.store(false, Ordering::SeqCst);
-        st.send(&out, &session, update);
+        st.send(&out, &session, with_background(update, &st));
         drop(agent);
     }
 }
@@ -572,8 +641,8 @@ pub async fn handle(method: &str, params: Value, server: &Server) -> Reply {
                 Some("start") => true,
                 _ => return Err((-32602, "replayFrom: only {\"type\": \"start\"} is known".to_string()).into()),
             };
-            if !is_subagent() && Session::open(&server.home, &sid).is_ok_and(|s| s.is_subagent()) {
-                return Err(no_session(&sid, "that is a subagent's session: resume the session that started it"));
+            if is_child(server, &sid) || (!is_subagent() && Session::open(&server.home, &sid).is_ok_and(|s| s.is_subagent())) {
+                return Err(child_refused());
             }
             let open_already = server.sessions.lock().unwrap().get(&sid).cloned();
             let live = match open_already {
@@ -587,7 +656,7 @@ pub async fn handle(method: &str, params: Value, server: &Server) -> Reply {
             let session = Session::open(&server.home, &sid).map_err(|e| no_session(&sid, &format!("{e:#}")))?;
             *st.hold.lock().unwrap() = Some(Vec::new());
             if replay_all {
-                replay(out, &sid, &Journal::new(&session.state_dir()));
+                replay(out, &sid, &Journal::new(&session.state_dir()), None);
                 // Its subagents, each with its own conversation and its own replay_complete.
                 let manager = st.manager.lock().unwrap().clone();
                 let children = manager.map(|m| m.info()).unwrap_or_default();
@@ -597,15 +666,26 @@ pub async fn handle(method: &str, params: Value, server: &Server) -> Reply {
                     st.children.lock().unwrap().insert(child.clone(), (info.id.clone(), u.clone()));
                     out.notify(&sid, u);
                     if let Ok(cs) = Session::open(&server.home, &child) {
-                        replay(out, &child, &Journal::new(&cs.state_dir()));
+                        replay(out, &child, &Journal::new(&cs.state_dir()), Some(&sid));
                     }
                     out.notify(&child, json!({"sessionUpdate": "replay_complete"}));
                 }
                 out.notify(&sid, json!({"sessionUpdate": "replay_complete"}));
             }
-            // Where the session is now.
+            // Where the session is now, with the current state of each subagent still at work.
+            if !replay_all {
+                let manager = st.manager.lock().unwrap().clone();
+                for info in manager.map(|m| m.info()).unwrap_or_default().iter().filter(|i| matches!(i.state.as_str(), "starting" | "working")) {
+                    if let Some(child) = &info.session {
+                        let u = subagent_update(info, &st.cwd);
+                        st.children.lock().unwrap().insert(child.clone(), (info.id.clone(), u.clone()));
+                        out.notify(&sid, u);
+                    }
+                }
+            }
             let running = st.running.load(Ordering::SeqCst);
-            out.notify(&sid, if running { state("running", None, None) } else { state("idle", Some("end_turn"), None) });
+            let now = if running { state("running", None, None) } else { state("idle", Some("end_turn"), None) };
+            out.notify(&sid, with_background(now, &st));
             let mut info = json!({"sessionUpdate": "session_info_update"});
             if let Some(t) = session.title().or_else(|| session.first_message()) {
                 info["title"] = json!(t);
@@ -780,7 +860,7 @@ async fn close(server: &Server, id: &str) {
     let pending: Vec<Queued> = std::mem::take(&mut *live.inbox.lock().unwrap());
     for q in pending {
         if let Some(w) = q.id.and_then(|i| st.waiters.lock().unwrap().remove(&i)) {
-            let _ = w.send(Err("the session was closed".into()));
+            let _ = w.send(Err((-32800, "the session was closed before the model took the prompt".into())));
         }
     }
     let mut agent = live.agent.lock().await;
@@ -831,12 +911,12 @@ async fn prompt(server: &Server, sid: &str, params: &Value) -> Reply {
     match live.agent.clone().try_lock_owned() {
         Ok(guard) => {
             drop(guard);
-            tokio::spawn(run_turns(out, session, live.clone(), Some(Prompt { text, attached, person, id: id.clone(), key: key.clone() })));
+            tokio::spawn(run_turns(out, session, live.clone(), Start::Prompt(Prompt { text, attached, person, id: id.clone(), key: key.clone() })));
         }
         Err(_) => {
             // Busy: the model takes it at its next step, and it is answered then.
             live.inbox.lock().unwrap().push(Queued { text, person, id: Some(id.clone()), key: key.clone(), attached });
-            tokio::spawn(run_turns(out, session, live.clone(), None));
+            tokio::spawn(run_turns(out, session, live.clone(), Start::Queued));
         }
     }
     let inserted = rx.await;
@@ -845,7 +925,7 @@ async fn prompt(server: &Server, sid: &str, params: &Value) -> Reply {
     }
     match inserted {
         Ok(Ok(())) => Ok(json!({"messageId": id})),
-        Ok(Err(why)) => Err((-32603, why).into()),
+        Ok(Err(e)) => Err(e.into()),
         Err(_) => Err((-32800, "the prompt was withdrawn before the model took it".to_string()).into()),
     }
 }

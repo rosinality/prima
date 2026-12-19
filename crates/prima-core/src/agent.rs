@@ -753,7 +753,7 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
                 self.ledger.append(Entry::Delegated { text: q.text.clone() })?;
                 self.push_user_text(&format!("[from the agent that started you]\n{}", q.text));
             }
-            self.record(crate::journal::Entry::User { text: q.text.clone(), id: Some(id.clone()), key: q.key.clone() });
+            self.record(crate::journal::Entry::User { text: q.text.clone(), id: Some(id.clone()), key: q.key.clone(), parent: !q.person });
             ids.push((id, q.text.clone()));
         }
         self.save()?;
@@ -816,7 +816,7 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
         self.push_user_text(text);
         let journal_at = self.journal.len();
         let (id, key) = self.message_meta.take().unwrap_or_else(|| (crate::journal::new_id("u"), None));
-        self.record(crate::journal::Entry::User { text: typed.to_string(), id: Some(id.clone()), key });
+        self.record(crate::journal::Entry::User { text: typed.to_string(), id: Some(id.clone()), key, parent: !person });
         self.emit(Event::Inserted(vec![(id, typed.to_string())]));
         let images = attached.iter().filter(|a| matches!(a, Attachment::Image { .. })).count();
         if images > 0 {
@@ -936,10 +936,14 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
                 return Ok((Status::Error, "the model returned an empty reply".into()));
             }
             self.messages.extend(resp.items.iter().cloned());
+            let mut texts = 0;
             for shown in self.model.dialect().display(&resp.items) {
                 match shown {
                     Shown::Assistant(text) if !text.trim().is_empty() => {
-                        let id = Some(self.reply_id.lock().unwrap().clone());
+                        // One id per message: a reply's later text blocks get their own.
+                        let base = self.reply_id.lock().unwrap().clone();
+                        let id = Some(if texts == 0 { base } else { format!("{base}-{texts}") });
+                        texts += 1;
                         self.record(crate::journal::Entry::Assistant { text, id })
                     }
                     Shown::Call { id, input, .. } => self.record(crate::journal::Entry::Call { id, input }),
