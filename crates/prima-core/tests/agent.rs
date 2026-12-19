@@ -897,3 +897,38 @@ async fn a_session_from_before_the_journal_gets_one_from_its_transcript_and_can_
     assert!(lines[2].starts_with("note: rewound"), "{lines:?}");
     assert_eq!(lines.len(), 3);
 }
+
+#[tokio::test]
+async fn the_persons_shell_setup_runs_before_each_command_and_the_model_is_told() {
+    if !prima_core::sandbox::available() {
+        return eprintln!("no sandbox on this system; skipped");
+    }
+    let e = env();
+    std::fs::write(
+        e.home.join("shell.sh"),
+        "grep() { echo \"setup grep: $*\"; }\nshopt -s expand_aliases\nalias hello='echo aliased'\n",
+    )
+    .unwrap();
+    let steps = vec![
+        check(
+            |b| {
+                let s = b["messages"].to_string();
+                assert!(s.contains("shell.sh") && s.contains("setup grep"), "the model sees the setup: {s}");
+            },
+            fake::bash("t1", json!({"command": "grep -r x .; hello; echo $LINENO"})),
+        ),
+        check(
+            |b| {
+                let s = b["messages"].to_string();
+                assert!(s.contains("setup grep: -r x .") && s.contains("aliased"), "{s}");
+            },
+            fake::text("ok"),
+        ),
+    ];
+    let (mut a, _) = agent(&e, Config::default(), steps, AllowAll);
+    let (status, _) = a.submit("search", &CancellationToken::new()).await.unwrap();
+    assert_eq!(status, Status::Done);
+    // The ledger and the classifier see the command as the model wrote it, without the setup.
+    let ledger = std::fs::read_to_string(a.session.ledger_path()).unwrap();
+    assert!(ledger.contains("grep -r x .") && !ledger.contains("shell.sh"), "{ledger}");
+}

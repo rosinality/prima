@@ -403,8 +403,16 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
         } else {
             String::new()
         };
+        // The person's shell setup changes what commands mean (grep may be another grep): say so, with its text.
+        let shell = match std::fs::read_to_string(sandbox::shell_setup(&self.home)) {
+            Ok(t) if !t.trim().is_empty() => {
+                let t: String = t.trim().chars().take(4000).collect();
+                format!("bash (commands run in bash -lc, each after the person's {}, so a command starts on line 2):\n```sh\n{t}\n```", sandbox::shell_setup(&self.home).display())
+            }
+            _ => "bash (commands run in bash -lc)".to_string(),
+        };
         let mut parts = vec![format!(
-            "<environment>\ncwd: {}\nos: {} ({})\nshell: bash (commands run in bash -lc)\ndate: {}\nmode: {}{subagents}\n</environment>",
+            "<environment>\ncwd: {}\nos: {} ({})\nshell: {shell}\ndate: {}\nmode: {}{subagents}\n</environment>",
             self.workdir.display(),
             std::env::consts::OS,
             std::env::consts::ARCH,

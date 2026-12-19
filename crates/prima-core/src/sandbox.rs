@@ -378,6 +378,21 @@ pub fn seccomp_file() -> anyhow::Result<std::fs::File> {
     Ok(f)
 }
 
+/// The person's shell setup, sourced before every command the model runs: `$PRIMA_HOME/shell.sh`.
+pub fn shell_setup(prima_home: &Path) -> PathBuf {
+    prima_home.join("shell.sh")
+}
+
+/// *command* preceded by the person's shell setup, when there is one. On a line of its own, so an alias it defines
+/// (with `shopt -s expand_aliases`) applies to the command.
+pub fn with_setup(prima_home: &Path, command: &str) -> String {
+    let setup = shell_setup(prima_home);
+    if !setup.is_file() {
+        return command.to_string();
+    }
+    format!(". '{}'\n{command}", setup.display().to_string().replace('\'', r"'\''"))
+}
+
 /// The program and arguments that run `bash -lc <command>` under *kind*.
 pub fn argv(kind: Profile, paths: &Paths, cfg: &SandboxConfig, command: &str) -> Vec<String> {
     let bash = if Path::new("/bin/bash").exists() { "/bin/bash" } else { "bash" };
@@ -409,7 +424,7 @@ pub fn argv(kind: Profile, paths: &Paths, cfg: &SandboxConfig, command: &str) ->
             }
         }
     }
-    v.extend([bash.to_string(), "-lc".to_string(), command.to_string()]);
+    v.extend([bash.to_string(), "-lc".to_string(), with_setup(&paths.prima_home, command)]);
     v
 }
 
@@ -543,6 +558,12 @@ mod tests {
         let (ok, _) = run(Profile::Escalated, &f, &format!("echo x > {:?}", f.paths.prima_home.join("AGENTS.md")));
         assert!(!ok, "the person's instructions, which the classifier trusts, stay read-only");
         let home = &f.paths.prima_home;
+        for p in ["AGENTS.md", "shell.sh"] {
+            for kind in [Profile::Contained, Profile::Escalated] {
+                let (ok, _) = run(kind, &f, &format!("echo x >> {:?}", home.join(p)));
+                assert!(!ok, "{p}, which the person wrote, stays read-only ({kind:?})");
+            }
+        }
         for dir in ["commands", "skills/x", "agents", "prompts", "hooks"] {
             let (ok, _) = run(Profile::Escalated, &f, &format!("mkdir -p {d:?} && echo x > {d:?}/SKILL.md", d = home.join(dir)));
             assert!(!ok, "the person's commands, skills, agents, prompts and hooks stay read-only ({dir})");

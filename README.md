@@ -446,6 +446,22 @@ request must carry the random token in the printed address, and requests naming 
 site's page are refused. The page loads nothing from elsewhere and shows the model's and commands' output as text,
 never as HTML.
 
+## Your shell setup
+
+`~/.prima/shell.sh`, if you write one, is sourced before every command the model runs, in the sandbox and out of
+it, so its functions and aliases are there for every command (aliases need `shopt -s expand_aliases` in it). The
+model is shown the file in its environment, so it knows when `grep` is not the system's; the ledger and the
+classifier see each command as the model wrote it. Like everything in `~/.prima`, commands cannot change it, and a
+repository cannot supply one.
+
+For example, macOS's grep reads every file in full on one core, which takes minutes in a large folder with images.
+[ugrep](https://github.com/Genivia/ugrep) takes grep's options and syntax (unlike `rg`, where `a\|b` means a
+literal `|`), so it can stand in for it:
+
+```sh
+grep() { ugrep -G -I --hidden --ignore-files --exclude-dir=.git "$@"; }   # `command grep` is the system's
+```
+
 ## Session layout
 
 ```
