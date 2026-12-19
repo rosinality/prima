@@ -455,6 +455,11 @@ version 1 as above, and prima's own subagents and web page stay on it. In versio
   it was interrupted, and the turn goes on. At the end of each turn the files it changed come as one diff (each
   file added, deleted, modified or moved, and a git patch with absolute paths), from the snapshot taken when the
   message came in.
+- Subagents are sessions of their own: each is announced in its parent's session (`subagent_update`, with its
+  state), and what it is given (`session_message`), says and runs comes under its own session id, as do its
+  requests to run something outside the sandbox. `session/cancel` on a subagent's session pauses it. A resume
+  replays each subagent's conversation after it is announced, with its own `replay_complete`; a subagent's session
+  is resumed through its parent.
 - Not taken: MCP servers and additional directories from the client (refused, as the protocol asks of an agent
   that does not advertise them). Draft-only parts (fork, rewind, status, archive) are not implemented.
 

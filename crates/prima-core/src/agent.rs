@@ -37,6 +37,9 @@ pub enum Event {
     Output { id: String, data: Vec<u8> },
     /// How a command that ran ended: its exit code, none when it was killed or cancelled.
     Exited { id: String, code: Option<i32> },
+    /// A subagent's own update (ACP version 1's shape), from its session *session*; also `_prima/task`, the
+    /// message it was given.
+    Child { session: String, update: Value },
     Meter(String),
     Notice(String),
     Retry { wait_s: f64, reason: String },

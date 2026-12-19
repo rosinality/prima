@@ -39,6 +39,11 @@ pub trait Reviewer: Send + Sync {
 pub trait Approver: Send + Sync {
     /// Put the command to the person. `None` when there is nobody to ask.
     async fn approve(&self, command: &str, why: &str) -> Option<bool>;
+    /// A subagent's command, from its session *session* and tool call *tool*: an interface that shows subagents'
+    /// sessions asks under theirs.
+    async fn approve_child(&self, _session: &str, _tool: &str, command: &str, why: &str) -> Option<bool> {
+        self.approve(command, why).await
+    }
     /// Whether there is a person to ask at all.
     fn present(&self) -> bool {
         true

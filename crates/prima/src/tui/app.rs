@@ -368,7 +368,7 @@ impl App {
             Event::Subagents(list) => self.subagents = list,
             Event::Reported(id) => self.items.push(Item::Notice(format!("subagent {id} reported"))),
             // The meter line and notices already say these.
-            Event::Inserted(_) | Event::Usage { .. } | Event::Compaction { .. } | Event::Output { .. } | Event::Exited { .. } => {}
+            Event::Inserted(_) | Event::Usage { .. } | Event::Compaction { .. } | Event::Output { .. } | Event::Exited { .. } | Event::Child { .. } => {}
             Event::TurnEnd { status, reply } => {
                 self.busy = false;
                 match status {
@@ -1726,7 +1726,7 @@ mod tests {
     }
 
     fn sub(id: &str, state: &str) -> prima_core::subagents::Info {
-        prima_core::subagents::Info { id: id.into(), agent: None, task: format!("task {id}"), state: state.into(), activity: "$ cargo test".into(), cost_usd: 0.01 }
+        prima_core::subagents::Info { id: id.into(), agent: None, task: format!("task {id}"), state: state.into(), activity: "$ cargo test".into(), cost_usd: 0.01, ..Default::default() }
     }
 
     #[test]

@@ -80,6 +80,14 @@ struct AcpApprover {
 
 #[async_trait::async_trait]
 impl prima_core::gate::Approver for AcpApprover {
+    async fn approve_child(&self, session: &str, tool: &str, command: &str, why: &str) -> Option<bool> {
+        match &self.v2 {
+            // Asked under the subagent's own session, where its command is shown.
+            Some(v2) if !session.is_empty() => crate::acp2::approve(&self.out, session, v2, tool, command, why).await,
+            _ => self.approve(command, why).await,
+        }
+    }
+
     async fn approve(&self, command: &str, why: &str) -> Option<bool> {
         if let Some(v2) = &self.v2 {
             let tool = self.current.lock().unwrap().clone();
@@ -173,7 +181,7 @@ fn update_for(e: &Event, current: &Mutex<String>) -> Option<Value> {
         }),
         Event::Reported(id) => text("agent_thought_chunk", &format!("[prima] subagent {id} reported; its report goes with the next message\n")),
         Event::Meter(_) | Event::TurnEnd { .. } | Event::Subagents(_) => return None,
-        Event::Inserted(_) | Event::Usage { .. } | Event::Compaction { .. } | Event::Output { .. } | Event::Exited { .. } => return None,
+        Event::Inserted(_) | Event::Usage { .. } | Event::Compaction { .. } | Event::Output { .. } | Event::Exited { .. } | Event::Child { .. } => return None,
     })
 }
 
@@ -473,8 +481,10 @@ pub(crate) async fn open(server: &Server, params: &Value, load: bool, v2: bool) 
         }
     }
     if let Some(st) = &state {
+        *st.session.lock().unwrap() = id.clone();
         *st.reply_id.lock().unwrap() = Some(agent.reply_id_handle());
         *st.running_call.lock().unwrap() = Some(agent.running_call_handle());
+        *st.manager.lock().unwrap() = agent.manager();
     }
     let (inbox, limits) = (agent.inbox(), agent.limits_handle());
     let live = Arc::new(Live { agent: Arc::new(tokio::sync::Mutex::new(agent)), cancel: Default::default(), inbox, limits, v2: state });

@@ -1504,3 +1504,55 @@ fn acp_2_streams_output_cancels_one_command_and_reports_the_changes() {
     assert_eq!(r["error"]["code"], -32602, "nothing to cancel any more");
     schema.check_all(&c.acp.seen, &c.calls);
 }
+
+#[test]
+fn acp_2_shows_subagents_as_their_own_sessions() {
+    if !prima_core::sandbox::available() {
+        return eprintln!("no sandbox on this system; skipped");
+    }
+    let exe = std::path::Path::new(env!("CARGO_BIN_EXE_prima")).canonicalize().unwrap().display().to_string();
+    let (port, _seen) = background_api(vec![format!("{exe} agent start 'JOB: SLOW'"), format!("{exe} agent wait a1")]);
+    let (_root, home, work) = setup(port);
+    let schema = Schema::load();
+    let mut c = Acp2::start(&home, &[]);
+    let sid = c.call("session/new", json!({"cwd": work}))["result"]["sessionId"].as_str().unwrap().to_string();
+    let at = c.mark();
+    c.call("session/prompt", json!({"sessionId": sid, "prompt": [{"type": "text", "text": "start one"}]}));
+
+    // The subagent is announced in the parent's session, and its own conversation comes under its session id.
+    let announced = c.update_since(at, |u| u["sessionUpdate"] == "subagent_update");
+    assert_eq!(announced["params"]["sessionId"], sid.as_str());
+    let child = announced["params"]["update"]["sessionId"].as_str().unwrap().to_string();
+    assert_ne!(child, sid);
+    let task = c.update_since(at, |u| u["sessionUpdate"] == "session_message");
+    assert_eq!(task["params"]["sessionId"], child.as_str());
+    assert_eq!(task["params"]["update"]["senderSessionId"], sid.as_str());
+    assert!(task["params"]["update"]["content"][0]["text"].as_str().unwrap().contains("JOB: SLOW"));
+    let cmd = c.update_since(at, |u| u["sessionUpdate"] == "tool_call_update" && u["rawInput"]["command"].as_str().is_some_and(|c| c.contains("late-sub")));
+    assert_eq!(cmd["params"]["sessionId"], child.as_str(), "the subagent's command is in its own session");
+
+    // Cancelling the subagent's session pauses it; the parent goes on.
+    c.acp.send(json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": child}}));
+    let paused = c.update_since(at, |u| u["sessionUpdate"] == "subagent_update" && u["state"]["stopReason"] == "cancelled");
+    assert_eq!(paused["params"]["update"]["sessionId"], child.as_str());
+    c.idle_since(at);
+    assert!(!work.join("late-sub.txt").exists(), "its command was stopped");
+    schema.check_all(&c.acp.seen, &c.calls);
+    drop(c);
+
+    // Resumed elsewhere: the subagent comes back with its own conversation and its own replay_complete.
+    let mut c = Acp2::start(&home, &[]);
+    let r = c.call("session/resume", json!({"sessionId": sid, "cwd": work, "replayFrom": {"type": "start"}}));
+    assert!(r.get("error").is_none(), "{r}");
+    let seen: Vec<(String, Value)> = c.acp.seen.iter().filter(|v| v["method"] == "session/update")
+        .map(|v| (v["params"]["sessionId"].as_str().unwrap().to_string(), v["params"]["update"].clone())).collect();
+    let at = |f: &dyn Fn(&(String, Value)) -> bool| seen.iter().position(f).unwrap_or_else(|| panic!("{seen:#?}"));
+    let announce = at(&|(s, u)| s == &sid && u["sessionUpdate"] == "subagent_update" && u["sessionId"] == child.as_str());
+    let child_history = at(&|(s, u)| s == &child && u["sessionUpdate"] == "user_message");
+    let child_done = at(&|(s, u)| s == &child && u["sessionUpdate"] == "replay_complete");
+    let parent_done = at(&|(s, u)| s == &sid && u["sessionUpdate"] == "replay_complete");
+    assert!(announce < child_history && child_history < child_done && child_done < parent_done, "{announce} {child_history} {child_done} {parent_done}");
+    let r = c.call("session/resume", json!({"sessionId": child, "cwd": work}));
+    assert_eq!(r["error"]["code"], -32002, "a subagent's session is resumed through its parent: {r}");
+    schema.check_all(&c.acp.seen, &c.calls);
+}

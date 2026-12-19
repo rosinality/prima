@@ -639,7 +639,7 @@ mod tests {
     fn subagents_show_below_the_input() {
         let mut app = App::new("m", Mode::Auto, "s");
         let info = |id: &str, state: &str| prima_core::subagents::Info {
-            id: id.into(), agent: Some("reviewer".into()), task: "review the diff".into(), state: state.into(), activity: "$ git diff".into(), cost_usd: 0.12,
+            id: id.into(), agent: Some("reviewer".into()), task: "review the diff".into(), state: state.into(), activity: "$ git diff".into(), cost_usd: 0.12, ..Default::default()
         };
         app.subagents = (1..=6).map(|i| info(&format!("a{i}"), if i == 1 { "working" } else { "idle" })).collect();
         let mut t = Terminal::new(TestBackend::new(100, 16)).unwrap();

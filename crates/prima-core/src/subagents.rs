@@ -72,7 +72,7 @@ impl State {
 }
 
 /// A subagent as the interface shows it.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, Default)]
 pub struct Info {
     pub id: String,
     pub agent: Option<String>,
@@ -80,6 +80,11 @@ pub struct Info {
     pub state: String,
     pub activity: String,
     pub cost_usd: f64,
+    /// Its session (none until its process opened one), and where it works.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    #[serde(skip)]
+    pub cwd: PathBuf,
 }
 
 struct Conn {
@@ -135,6 +140,8 @@ struct Child {
     turns: AtomicU64,
     /// When its last turn ended (or it was made), for choosing which one sleeps first.
     since: Mutex<Instant>,
+    /// While a woken process replays its conversation: those updates are history, not news.
+    replaying: AtomicBool,
 }
 
 impl Child {
@@ -155,6 +162,7 @@ impl Child {
             conn: Default::default(),
             asleep: AtomicBool::new(asleep),
             turns: AtomicU64::new(0),
+            replaying: AtomicBool::new(false),
             since: Mutex::new(Instant::now()),
         }
     }
@@ -245,7 +253,10 @@ impl Manager {
         // Subagents of an earlier run of this session, to be woken by id.
         for r in m.records() {
             let n: u32 = r.id.trim_start_matches('a').parse().unwrap_or(0);
-            *m.next.lock().unwrap() = (*m.next.lock().unwrap()).max(n);
+            // One lock: the guard of a right-hand `lock()` would live to the end of the statement.
+            let mut next = m.next.lock().unwrap();
+            *next = (*next).max(n);
+            drop(next);
             let agent = r.agent.and_then(|a| crate::skills::agent(&m.home, &a));
             let c = Child::new(r.id, agent, r.task, r.cwd, None, Some(r.session), State::Idle, "from an earlier run; a message wakes it", true);
             m.children.lock().unwrap().push(Arc::new(c));
@@ -298,6 +309,8 @@ impl Manager {
                 },
                 activity: c.activity.lock().unwrap().clone(),
                 cost_usd: *c.cost.lock().unwrap(),
+                session: c.session.lock().unwrap().clone(),
+                cwd: c.cwd.clone(),
             })
             .collect()
     }
@@ -552,7 +565,10 @@ impl Manager {
         let existing = c.session.lock().unwrap().clone();
         let sid = match existing {
             Some(sid) => {
-                conn.request("session/load", json!({"sessionId": sid, "cwd": c.cwd, "mcpServers": []})).await?;
+                c.replaying.store(true, Ordering::SeqCst);
+                let loaded = conn.request("session/load", json!({"sessionId": sid, "cwd": c.cwd, "mcpServers": []})).await;
+                c.replaying.store(false, Ordering::SeqCst);
+                loaded?;
                 // The load replays its conversation; that is not this turn's reply.
                 c.reply.lock().unwrap().clear();
                 sid
@@ -570,6 +586,11 @@ impl Manager {
     }
 
     fn on_update(&self, c: &Child, u: &Value) {
+        if !c.replaying.load(Ordering::SeqCst)
+            && let Some(session) = c.session.lock().unwrap().clone()
+        {
+            (self.events)(Event::Child { session, update: u.clone() });
+        }
         let mut changed = false;
         match u["sessionUpdate"].as_str() {
             Some("agent_message_chunk") => {
@@ -596,7 +617,9 @@ impl Manager {
         let input = &params["toolCall"]["rawInput"];
         let command = input["command"].as_str().unwrap_or_default();
         let why = format!("subagent {}{}: {}", c.id, c.agent.as_ref().map(|a| format!(" ({})", a.name)).unwrap_or_default(), input["why"].as_str().unwrap_or_default());
-        self.approver.approve(command, &why).await == Some(true)
+        let session = c.session.lock().unwrap().clone().unwrap_or_default();
+        let tool = params["toolCall"]["toolCallId"].as_str().unwrap_or_default();
+        self.approver.approve_child(&session, tool, command, &why).await == Some(true)
     }
 
     /// Run a turn of *c* on *text* in the background; it reports when the turn ends.
@@ -610,6 +633,8 @@ impl Manager {
             me.changed();
             let result = async {
                 let (conn, sid) = me.connect(&c).await?;
+                // What it was given, for an interface that shows the subagent's own conversation.
+                (me.events)(Event::Child { session: sid.clone(), update: json!({"sessionUpdate": "_prima/task", "text": text, "fromPerson": from_person}) });
                 conn.notify("_prima/limits", me.limits(&c, &sid));
                 conn.request(
                     "session/prompt",
@@ -911,5 +936,36 @@ impl Drop for StopOnDrop {
                 }
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A session reopened with subagents from an earlier run: making its manager must not hang (it once took the
+    /// same lock twice in one statement).
+    #[test]
+    fn a_manager_takes_up_an_earlier_runs_subagents() {
+        let d = tempfile::tempdir().unwrap();
+        let state = d.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(
+            state.join("subagents.json"),
+            serde_json::to_vec(&json!([{"id": "a3", "agent": null, "task": "count", "cwd": d.path(), "session": "s-child"}])).unwrap(),
+        )
+        .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let dir = d.path().to_path_buf();
+        std::thread::spawn(move || {
+            let parent = ParentState { mode: Mode::Auto, paused: false, counters: Default::default(), budget_left: None, person: false };
+            let m = Manager::new(
+                dir.join("prima"), dir.clone(), dir.clone(), dir.join("state"), "s".into(), 0, "anthropic".into(), "m".into(),
+                vec![], crate::ledger::Ledger::new(dir.join("l.jsonl")), Arc::new(|_| {}), Arc::new(crate::gate::Nobody), parent, None,
+            );
+            let _ = tx.send(m.info());
+        });
+        let info = rx.recv_timeout(Duration::from_secs(5)).expect("Manager::new returned");
+        assert_eq!((info[0].id.as_str(), info[0].state.as_str(), info[0].session.as_deref()), ("a3", "asleep", Some("s-child")));
     }
 }

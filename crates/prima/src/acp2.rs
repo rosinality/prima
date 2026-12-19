@@ -26,8 +26,8 @@ use crate::acp::{Live, Out, Reply, RpcError, Server, first_line, internal, is_su
 pub struct V2 {
     /// The session's working directory (a permission request's `cwd`).
     pub cwd: PathBuf,
-    /// While a resume replays the conversation, live updates wait here.
-    hold: Mutex<Option<Vec<Value>>>,
+    /// While a resume replays the conversation, live updates wait here (with the session each is for).
+    hold: Mutex<Option<Vec<(String, Value)>>>,
     /// Prompts waiting to be answered: by message id, told when the message is in (or why it never will be).
     waiters: Mutex<HashMap<String, oneshot::Sender<Result<(), String>>>>,
     /// Idempotency keys of prompts not yet in the journal, and their message ids.
@@ -43,6 +43,14 @@ pub struct V2 {
     pub running_call: Mutex<Option<prima_core::agent::RunningCall>>,
     /// Commands seen, by tool call id: what each runs, and whether the client cancelled it.
     commands: Mutex<HashMap<String, (String, bool)>>,
+    /// This session's id.
+    pub session: Mutex<String>,
+    /// Its subagents' sessions as last announced: their prima id and the update sent.
+    children: Mutex<HashMap<String, (String, Value)>>,
+    /// Per subagent session, which of its messages is current (a command starts the next).
+    child_messages: Mutex<HashMap<String, u64>>,
+    /// The session's subagents, reached without waiting for its turn.
+    pub manager: Mutex<Option<Arc<prima_core::subagents::Manager>>>,
 }
 
 impl V2 {
@@ -58,14 +66,33 @@ impl V2 {
             config: Mutex::new(json!([])),
             running_call: Default::default(),
             commands: Default::default(),
+            session: Default::default(),
+            children: Default::default(),
+            child_messages: Default::default(),
+            manager: Default::default(),
         }
     }
 
     fn send(&self, out: &Out, session: &str, update: Value) {
         match self.hold.lock().unwrap().as_mut() {
-            Some(held) => held.push(update),
+            Some(held) => held.push((session.to_string(), update)),
             None => out.notify(session, update),
         }
+    }
+
+    /// A subagent's session made known to the client (once), before anything of its own is shown.
+    fn announce(&self, out: &Out, child: &str) {
+        let new = !self.children.lock().unwrap().contains_key(child);
+        if new {
+            let u = json!({"sessionUpdate": "subagent_update", "sessionId": child, "state": {"state": "running"}, "cwd": self.cwd,
+                           "capabilities": {"cancel": {}}});
+            self.children.lock().unwrap().insert(child.to_string(), (String::new(), u.clone()));
+            self.send(out, &self.parent(), u);
+        }
+    }
+
+    fn parent(&self) -> String {
+        self.session.lock().unwrap().clone()
     }
 
     fn reply_id(&self) -> String {
@@ -187,9 +214,96 @@ pub fn event(out: &Out, session: &str, st: &V2, current: &Mutex<String>, e: &Eve
             }
             u
         }
-        Event::Delivered(_) | Event::Meter(_) | Event::TurnEnd { .. } | Event::Subagents(_) => return,
+        Event::Subagents(list) => {
+            for info in list {
+                let Some(child) = &info.session else { continue };
+                let u = subagent_update(info, &st.cwd);
+                let mut children = st.children.lock().unwrap();
+                if children.get(child).map(|c| &c.1) != Some(&u) {
+                    children.insert(child.clone(), (info.id.clone(), u.clone()));
+                    drop(children);
+                    st.send(out, session, u);
+                }
+            }
+            return;
+        }
+        Event::Child { session: child, update } => {
+            st.announce(out, child);
+            if let Some(u) = child_update(st, session, child, update) {
+                st.send(out, child, u);
+            }
+            return;
+        }
+        Event::Delivered(_) | Event::Meter(_) | Event::TurnEnd { .. } => return,
     };
     st.send(out, session, update);
+}
+
+/// A subagent as v2 shows one: its session, task and state.
+fn subagent_update(info: &prima_core::subagents::Info, cwd: &std::path::Path) -> Value {
+    let state = match info.state.as_str() {
+        "starting" | "working" => json!({"state": "running"}),
+        "paused" | "stopped" => json!({"state": "idle", "stopReason": "cancelled"}),
+        s if s.starts_with("failed") => json!({"state": "idle", "stopReason": "error", "error": {"code": -32603, "message": s}}),
+        _ => json!({"state": "idle", "stopReason": "end_turn"}),
+    };
+    let cwd = if info.cwd.as_os_str().is_empty() { cwd.to_path_buf() } else { info.cwd.clone() };
+    let title = match &info.agent {
+        Some(a) => format!("{} ({a}): {}", info.id, info.task),
+        None => format!("{}: {}", info.id, info.task),
+    };
+    json!({"sessionUpdate": "subagent_update", "sessionId": info.session, "title": title, "state": state, "cwd": cwd,
+           "capabilities": {"cancel": {}}})
+}
+
+/// A subagent's own update (version 1's shape, from its process) as version 2's, under its session.
+fn child_update(st: &V2, parent: &str, child: &str, u: &Value) -> Option<Value> {
+    let current = |bump: bool| {
+        let mut m = st.child_messages.lock().unwrap();
+        let n = m.entry(child.to_string()).or_insert(0);
+        if bump {
+            *n += 1;
+        }
+        *n
+    };
+    Some(match u["sessionUpdate"].as_str()? {
+        "_prima/task" => {
+            let n = current(true);
+            let content = json!([text(u["text"].as_str().unwrap_or_default())]);
+            if u["fromPerson"] == true {
+                json!({"sessionUpdate": "user_message", "messageId": format!("{child}-u{n}"), "content": content})
+            } else {
+                json!({"sessionUpdate": "session_message", "messageId": format!("{child}-u{n}"), "senderSessionId": parent,
+                       "recipientSessionId": child, "content": content})
+            }
+        }
+        "agent_message_chunk" => json!({"sessionUpdate": "agent_message_chunk", "messageId": format!("{child}-a{}", current(false)), "content": u["content"]}),
+        "agent_thought_chunk" => json!({"sessionUpdate": "agent_thought_chunk", "messageId": format!("{child}-t{}", current(false)), "content": u["content"]}),
+        "user_message_chunk" => {
+            let n = current(true);
+            json!({"sessionUpdate": "user_message", "messageId": format!("{child}-u{n}"), "content": [u["content"]]})
+        }
+        "tool_call" => {
+            current(true);
+            let mut t = json!({"sessionUpdate": "tool_call_update", "name": "bash"});
+            for k in ["toolCallId", "title", "kind", "status", "rawInput", "content"] {
+                if !u[k].is_null() {
+                    t[k] = u[k].clone();
+                }
+            }
+            t
+        }
+        "tool_call_update" => {
+            let mut t = json!({"sessionUpdate": "tool_call_update"});
+            for k in ["toolCallId", "status", "content"] {
+                if !u[k].is_null() {
+                    t[k] = u[k].clone();
+                }
+            }
+            t
+        }
+        _ => return None,
+    })
 }
 
 fn usage(used: u64, size: Option<u64>, cost: Option<f64>) -> Value {
@@ -458,6 +572,9 @@ pub async fn handle(method: &str, params: Value, server: &Server) -> Reply {
                 Some("start") => true,
                 _ => return Err((-32602, "replayFrom: only {\"type\": \"start\"} is known".to_string()).into()),
             };
+            if !is_subagent() && Session::open(&server.home, &sid).is_ok_and(|s| s.is_subagent()) {
+                return Err(no_session(&sid, "that is a subagent's session: resume the session that started it"));
+            }
             let open_already = server.sessions.lock().unwrap().get(&sid).cloned();
             let live = match open_already {
                 Some(l) => l,
@@ -471,6 +588,19 @@ pub async fn handle(method: &str, params: Value, server: &Server) -> Reply {
             *st.hold.lock().unwrap() = Some(Vec::new());
             if replay_all {
                 replay(out, &sid, &Journal::new(&session.state_dir()));
+                // Its subagents, each with its own conversation and its own replay_complete.
+                let manager = st.manager.lock().unwrap().clone();
+                let children = manager.map(|m| m.info()).unwrap_or_default();
+                for info in children {
+                    let Some(child) = info.session.clone() else { continue };
+                    let u = subagent_update(&info, &st.cwd);
+                    st.children.lock().unwrap().insert(child.clone(), (info.id.clone(), u.clone()));
+                    out.notify(&sid, u);
+                    if let Ok(cs) = Session::open(&server.home, &child) {
+                        replay(out, &child, &Journal::new(&cs.state_dir()));
+                    }
+                    out.notify(&child, json!({"sessionUpdate": "replay_complete"}));
+                }
                 out.notify(&sid, json!({"sessionUpdate": "replay_complete"}));
             }
             // Where the session is now.
@@ -494,8 +624,8 @@ pub async fn handle(method: &str, params: Value, server: &Server) -> Reply {
                 }
                 Err(_) => (st.config.lock().unwrap().clone(), available_commands(&server.home, &st.cwd)),
             };
-            for u in st.hold.lock().unwrap().take().unwrap_or_default() {
-                out.notify(&sid, u);
+            for (s, u) in st.hold.lock().unwrap().take().unwrap_or_default() {
+                out.notify(&s, u);
             }
             Ok(json!({"configOptions": config, "availableCommands": commands}))
         }
@@ -542,6 +672,21 @@ pub async fn handle(method: &str, params: Value, server: &Server) -> Reply {
         "session/cancel" => {
             if let Ok(l) = live_session(server, &sid) {
                 cancel(out, &l);
+            } else {
+                // A subagent's session: pausing it stops its turn.
+                let lives: Vec<Arc<Live>> = server.sessions.lock().unwrap().values().cloned().collect();
+                for l in lives {
+                    let ours = l.v2.as_ref().is_some_and(|st| st.children.lock().unwrap().contains_key(&sid));
+                    if !ours {
+                        continue;
+                    }
+                    let manager = l.v2.as_ref().and_then(|st| st.manager.lock().unwrap().clone());
+                    if let Some(m) = manager
+                        && let Some(info) = m.info().into_iter().find(|i| i.session.as_deref() == Some(sid.as_str()))
+                    {
+                        let _ = m.pause(&info.id).await;
+                    }
+                }
             }
             Ok(Value::Null)
         }
