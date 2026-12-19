@@ -464,13 +464,15 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             (PickKind::Models, _) => " models (or /model NAME for another) ",
             (PickKind::Rewind, _) => " rewind to before which message? (conversation and files) ",
             (PickKind::Agents, _) => " subagents ",
+            (PickKind::Settings, _) => " settings (~/.prima/config.toml) ",
         };
         let help = match (p.kind, &p.renaming) {
             (_, Some(name)) => format!(" new name: {name}▏ Enter saves · Esc cancels "),
             (PickKind::Sessions, None) => " Enter open · Ctrl-A all folders · Ctrl-R rename · Ctrl-D to the trash · Esc close ".to_string(),
             (PickKind::Models, None) => " Enter switch · Esc close ".to_string(),
             (PickKind::Rewind, None) => " Enter rewinds, and puts the message back in the input · Esc close ".to_string(),
-            (PickKind::Agents, None) => " Enter write to it · Ctrl-P pause or resume · Ctrl-K stop · Esc close ".to_string(),
+            (PickKind::Agents, None) => " Enter write to it · Ctrl-O see its conversation · Ctrl-P pause or resume · Ctrl-K stop · Esc close ".to_string(),
+            (PickKind::Settings, None) => " Enter edits it in the input (/set KEY VALUE) · Esc close ".to_string(),
         };
         let mut rows: Vec<Line> = Vec::new();
         if p.rows.is_empty() {

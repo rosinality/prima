@@ -156,6 +156,10 @@ pub enum Op {
     Login { provider: String, key: String },
     Logout(Option<String>),
     Theme(String),
+    /// Open the settings list.
+    Settings,
+    /// Write one setting: its key and value.
+    Set(String, String),
 }
 
 /// What the picker picks.
@@ -165,6 +169,7 @@ pub enum PickKind {
     Models,
     Rewind,
     Agents,
+    Settings,
 }
 
 /// Ctrl-F: what is looked for, whether it is still being typed, and which match (from the newest) is shown.
@@ -245,6 +250,8 @@ pub const COMMANDS: &[Command] = &[
     Command { name: "agent", args: &[], help: "/agent ID MESSAGE gives a subagent more to do as your words; /agent ID pause|resume|stop" },
     Command { name: "rewind", args: &[], help: "go back to before one of your messages: conversation and files (also Esc Esc)" },
     Command { name: "theme", args: &["auto", "dark", "light"], help: "the shade behind your messages; set `theme` in config.toml to keep it" },
+    Command { name: "settings", args: &[], help: "the settings in config.toml: pick one to change it (/set KEY VALUE)" },
+    Command { name: "set", args: &[], help: "change a setting in config.toml, its comments kept: /set KEY VALUE" },
     Command { name: "vim", args: &[], help: "vim keys in the input, or the usual ones again (`editor_mode` in config.toml)" },
     Command { name: "mouse", args: &[], help: "leave selection and scrolling to the terminal, or take them back (`mouse` in config.toml)" },
     Command { name: "login", args: &["anthropic", "openai", "gemini", "openai-chat"], help: "save an API key, typed unseen" },
@@ -773,6 +780,11 @@ impl App {
                     PickKind::Sessions => Action::Op(Op::Open(row.id)),
                     PickKind::Models => Action::Op(Op::Model(Some(row.id))),
                     PickKind::Rewind => Action::Op(Op::Rewind(row.id.parse().unwrap_or(0))),
+                    PickKind::Settings => {
+                        // Ready to change: the value as it is, after the key.
+                        self.set_input(format!("/set {} {}", row.id, row.detail.split(" · ").next().unwrap_or_default()));
+                        Action::None
+                    }
                 };
             }
             _ => {}
@@ -1436,6 +1448,12 @@ impl App {
             }
             (Some("logout"), p) => Action::Op(Op::Logout(p.map(String::from))),
             (Some("effort"), arg) => Action::Op(Op::Effort(arg.map(String::from))),
+            (Some("settings"), _) => Action::Op(Op::Settings),
+            (Some("set"), Some(key)) => {
+                // The rest of the line after the key, spaces and all (a list's commas).
+                let value = cmd.trim_start().strip_prefix("set").unwrap_or_default().trim_start().strip_prefix(key).unwrap_or_default().trim().to_string();
+                Action::Op(Op::Set(key.to_string(), value))
+            }
             (Some("status" | "usage"), _) => Action::Op(Op::Status),
             (Some("export"), _) => Action::Op(Op::Export),
             (Some("mcp"), arg) => Action::Op(Op::Mcp(arg.map(String::from))),
@@ -1595,6 +1613,14 @@ mod tests {
         a.busy = true;
         assert_eq!(a.key(key(KeyCode::Esc)), Action::None, "Esc declines, it does not stop the turn");
         assert_eq!(rx.try_recv().unwrap(), None);
+    }
+
+    #[test]
+    fn set_takes_the_rest_of_the_line_as_the_value() {
+        let mut a = App::new("m", Mode::Auto, "s");
+        assert_eq!(a.command("set sandbox.allow_hosts crates.io, *.pypi.org"), Action::Op(Op::Set("sandbox.allow_hosts".into(), "crates.io, *.pypi.org".into())));
+        assert_eq!(a.command("set max_cost_usd"), Action::Op(Op::Set("max_cost_usd".into(), String::new())));
+        assert_eq!(a.command("settings"), Action::Op(Op::Settings));
     }
 
     #[test]

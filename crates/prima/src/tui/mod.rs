@@ -505,6 +505,67 @@ pub async fn run(base: Config, cfg: Config, spec: Spec, home: PathBuf, session: 
                             app.rendered.borrow_mut().clear();
                             app.items.push(Item::Notice(format!("theme: {t} (set `theme = \"{t}\"` in config.toml to keep it)")));
                         }
+                        Action::Op(app::Op::Settings) => match crate::settings::all(&home) {
+                            Ok(rows) => {
+                                let rows = rows
+                                    .into_iter()
+                                    .map(|(s, v)| app::PickRow {
+                                        id: s.key.to_string(),
+                                        name: s.key.to_string(),
+                                        detail: format!("{} · {}", if v.is_empty() { "(unset)" } else { &v }, s.help),
+                                        enabled: true,
+                                    })
+                                    .collect();
+                                app.picker = Some(app::Picker::new(app::PickKind::Settings, rows));
+                            }
+                            Err(e) => app.items.push(Item::Error(format!("{e:#}"))),
+                        },
+                        Action::Op(app::Op::Set(key, value)) => match crate::settings::set(&home, &key, &value) {
+                            Ok(written) => {
+                                // What has a live counterpart takes effect now; the rest with the next session.
+                                let now = match key.as_str() {
+                                    "mode" => {
+                                        let m = match written.as_str() {
+                                            "ask" => Mode::Ask,
+                                            "yolo" => Mode::Yolo,
+                                            _ => Mode::Auto,
+                                        };
+                                        app.mode = m;
+                                        let _ = agent_tx.send(ToAgent::SetMode(m));
+                                        true
+                                    }
+                                    "effort" => {
+                                        let _ = agent_tx.send(ToAgent::Op(app::Op::Effort(Some(written.clone()))));
+                                        true
+                                    }
+                                    "theme" => {
+                                        app.user_bg = shade(themed(bg, &written), truecolor);
+                                        app.rendered.borrow_mut().clear();
+                                        true
+                                    }
+                                    "editor_mode" => {
+                                        app.vim = written == "vim";
+                                        true
+                                    }
+                                    "mouse" => {
+                                        app.mouse = written == "true" || written == "on" || written == "yes";
+                                        let _ = if app.mouse {
+                                            crossterm::execute!(std::io::stdout(), crossterm::event::EnableMouseCapture)
+                                        } else {
+                                            crossterm::execute!(std::io::stdout(), crossterm::event::DisableMouseCapture)
+                                        };
+                                        true
+                                    }
+                                    _ => false,
+                                };
+                                app.items.push(Item::Notice(format!(
+                                    "{key} = {written} in {}{}",
+                                    prima_core::config::Config::path(&home).display(),
+                                    if now { "" } else { " (from the next session)" }
+                                )));
+                            }
+                            Err(e) => app.items.push(Item::Error(format!("{e:#}"))),
+                        },
                         Action::Op(op) => { let _ = agent_tx.send(ToAgent::Op(op)); }
                         Action::SetMode(m) => {
                             if m != Mode::Yolo && !prima_core::sandbox::available() {

@@ -58,6 +58,11 @@ target/release/prima config                # where things are, and the settings 
 | Ctrl-L, Ctrl-Z, Ctrl-D | redraw; suspend to the shell (`fg` returns); quit |
 | `?` on an empty input | these keys |
 
+`/settings` lists the settings worth changing from here (mode, effort, cost limit, notifications, theme, keys,
+mouse, compaction, subagents, the sandbox's localhost and hosts) with their values; Enter puts `/set KEY VALUE` in
+the input to change one. It is written into `~/.prima/config.toml` with the file's comments and layout kept, and
+what has a live counterpart (mode, effort, theme, keys, mouse) takes effect at once.
+
 While a command runs, its last few lines of output show under it as they are written. At the end of each turn the
 files it changed are listed in one line (a click shows the patch), and the status line has a gauge of how full the
 model's context is (yellow past 70%, red past 90%).

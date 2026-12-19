@@ -3,6 +3,7 @@ mod acp2;
 mod headless;
 mod web;
 mod mcp_cli;
+mod settings;
 mod tui;
 
 use std::io::{IsTerminal, Read};
