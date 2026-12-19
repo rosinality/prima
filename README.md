@@ -433,6 +433,26 @@ Prompts take text, mentions of files (the model reads them), embedded files and 
 offers are not used: prima reaches yours through commands (`prima mcp add`). `--mode`, `--model`, `--provider` and
 `--max-cost` work as for a session.
 
+### Version 2
+
+A client that asks for protocol version 2 in `initialize` gets it (the
+[Preview](https://agentclientprotocol.com/protocol/v2/migration) schema of 2026-12-15); one that asks for 1 gets
+version 1 as above, and prima's own subagents and web page stay on it. In version 2:
+
+- A prompt is answered with its message id as soon as it is in the conversation; the turn's end is the session going
+  idle (`state_update`), with why. A prompt sent while the model works is not refused: the model takes it at its
+  next step, and it is answered then. A retried prompt with the same `idempotencyKey` is the same message, also
+  after a restart (the key and the id are kept in the session's journal).
+- `session/resume` with `replayFrom: {"type": "start"}` replays the conversation from the journal with the ids it
+  was shown with, then where the session stands (running or idle, its title, the meter).
+- The mode, the model and the effort are config options. Sessions can be listed (`session/list`), closed (which
+  stops their subagents), deleted (to `~/.prima/trash`) and titled.
+- The meter is `usage_update` (context used, the window, the cost with subagents'), prima's notices are `notice`,
+  a compaction is `compaction_update` with its summary, and a command put to you makes the session
+  `requires_action` until you answer (a cancel withdraws the question).
+- Not taken: MCP servers and additional directories from the client (refused, as the protocol asks of an agent
+  that does not advertise them). Draft-only parts (fork, rewind, status, archive) are not implemented.
+
 ## In a browser
 
 `prima web` serves prima on `127.0.0.1` and prints a private address (`--open` opens it, `--port` fixes the port).

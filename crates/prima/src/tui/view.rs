@@ -593,7 +593,7 @@ mod tests {
     fn queued_messages_show_above_the_input() {
         let mut app = App::new("m", Mode::Auto, "s");
         app.busy = true;
-        app.queued.lock().unwrap().push(prima_core::agent::Queued { text: "also fix the docs".into(), person: true });
+        app.queued.lock().unwrap().push(prima_core::agent::Queued { text: "also fix the docs".into(), person: true, ..Default::default() });
         let mut t = Terminal::new(TestBackend::new(60, 12)).unwrap();
         t.draw(|f| draw(f, &mut app)).unwrap();
         let buf = t.backend().buffer().clone();

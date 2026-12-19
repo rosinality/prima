@@ -1,4 +1,5 @@
 mod acp;
+mod acp2;
 mod headless;
 mod web;
 mod mcp_cli;

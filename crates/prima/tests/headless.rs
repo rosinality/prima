@@ -1206,3 +1206,242 @@ fn background_subagents_started_together_share_the_budget() {
     assert!(last.contains("started a1") && last.contains("started a2"), "the second must not find the budget spent: {last}");
     assert!(!last.contains("budget for a subagent is spent"), "{last}");
 }
+
+/// The ACP v2 schema (agentclientprotocol/agent-client-protocol, schema/v2/schema.json at 4ae1273, 2026-12-15,
+/// Apache-2.0): what prima sends on a v2 connection is checked against it, not against prima's own reading of it.
+struct Schema(Value);
+
+impl Schema {
+    fn load() -> Self {
+        Self(serde_json::from_str(include_str!("acp-v2-schema.json")).unwrap())
+    }
+
+    fn check(&self, def: &str, v: &Value, what: &str) {
+        let mut s = self.0.clone();
+        let o = s.as_object_mut().unwrap();
+        o.remove("anyOf");
+        o.remove("allOf");
+        o.insert("$ref".into(), json!(format!("#/$defs/{def}")));
+        let validator = jsonschema::validator_for(&s).unwrap();
+        let errors: Vec<String> = validator.iter_errors(v).map(|e| format!("{} at {}", e, e.instance_path)).collect();
+        assert!(errors.is_empty(), "{what} is not a valid {def}: {errors:#?}\n{v:#}");
+    }
+
+    /// Every message prima sent: notifications, its requests to the client, and its answers to *calls* (id → method).
+    fn check_all(&self, seen: &[Value], calls: &std::collections::HashMap<u64, String>) {
+        for m in seen {
+            match m["method"].as_str() {
+                Some("session/update") => self.check("UpdateSessionNotification", &m["params"], "an update"),
+                Some("session/request_permission") => self.check("RequestPermissionRequest", &m["params"], "a permission request"),
+                Some("$/cancel_request") => self.check("CancelRequestNotification", &m["params"], "a cancel"),
+                Some(other) => panic!("prima sent {other}"),
+                None => {
+                    let Some(method) = m["id"].as_u64().and_then(|i| calls.get(&i)) else { continue };
+                    if m.get("error").is_some() {
+                        continue;
+                    }
+                    let def = self.0["x-methods"]["agent"][method]["result"].as_str().unwrap().trim_start_matches("#/$defs/").to_string();
+                    self.check(&def, &m["result"], &format!("the answer to {method}"));
+                }
+            }
+        }
+    }
+}
+
+/// A v2 client's view: the calls it made, to check prima's answers by.
+struct Acp2 {
+    acp: Acp,
+    calls: std::collections::HashMap<u64, String>,
+    next: u64,
+}
+
+impl Acp2 {
+    fn start(home: &std::path::Path, args: &[&str]) -> Self {
+        let mut c = Self { acp: Acp::start(home, args), calls: Default::default(), next: 0 };
+        let init = c.call("initialize", json!({"protocolVersion": 2, "info": {"name": "test", "version": "1"}, "capabilities": {}}));
+        assert_eq!(init["result"]["protocolVersion"], 2, "{init}");
+        c
+    }
+
+    fn send(&mut self, method: &str, params: Value) -> u64 {
+        self.next += 1;
+        self.calls.insert(self.next, method.to_string());
+        self.acp.send(json!({"jsonrpc": "2.0", "id": self.next, "method": method, "params": params}));
+        self.next
+    }
+
+    /// The answer to request *id*, whether already read or still to come.
+    fn answer(&mut self, id: u64) -> Value {
+        let is = |v: &Value| v["id"] == id && v.get("method").is_none();
+        if let Some(v) = self.acp.seen.iter().find(|v| is(v)) {
+            return v.clone();
+        }
+        self.acp.until(is)
+    }
+
+    fn call(&mut self, method: &str, params: Value) -> Value {
+        let id = self.send(method, params);
+        self.answer(id)
+    }
+
+    fn updates(&self, session: &str) -> Vec<Value> {
+        self.acp.seen.iter().filter(|v| v["method"] == "session/update" && v["params"]["sessionId"] == session).map(|v| v["params"]["update"].clone()).collect()
+    }
+
+    /// The first update matching *f* from message *from* on, whether already read or still to come.
+    fn update_since(&mut self, from: usize, f: impl Fn(&Value) -> bool) -> Value {
+        let is = |v: &Value| v["method"] == "session/update" && f(&v["params"]["update"]);
+        if let Some(v) = self.acp.seen[from.min(self.acp.seen.len())..].iter().find(|v| is(v)) {
+            return v.clone();
+        }
+        self.acp.until(is)
+    }
+
+    /// The session going idle after message *from*.
+    fn idle_since(&mut self, from: usize) -> Value {
+        self.update_since(from, |u| u["state"] == "idle")
+    }
+
+    fn mark(&self) -> usize {
+        self.acp.seen.len()
+    }
+}
+
+#[test]
+fn an_editor_speaks_acp_2_with_prima() {
+    if !prima_core::sandbox::available() {
+        return eprintln!("no sandbox on this system; skipped");
+    }
+    let (port, seen_requests) = serve(|body, _| {
+        let last = body["messages"].as_array().unwrap().last().unwrap().to_string();
+        if last.contains("take your time") {
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            return sse(&[json!({"type": "text", "text": "slow one done"})], "end_turn");
+        }
+        if last.contains("outside please") {
+            return sse(&[json!({"type": "tool_use", "id": "e1", "input": {"command": "echo out > ../outside2.txt", "escalate": true}})], "tool_use");
+        }
+        if last.contains("tool_result") {
+            return sse(&[json!({"type": "text", "text": "done"})], "end_turn");
+        }
+        if last.contains("write a.txt") {
+            return sse(&[json!({"type": "text", "text": "Writing it."}), json!({"type": "tool_use", "id": "c1", "input": {"command": "echo hi > a.txt"}})], "tool_use");
+        }
+        sse(&[json!({"type": "text", "text": "ok"})], "end_turn")
+    });
+    let (_root, home, work) = setup(port);
+    let schema = Schema::load();
+
+    // Nothing before initialize.
+    let mut early = Acp::start(&home, &[]);
+    let r = early.call(1, "session/list", json!({}));
+    assert_eq!(r["error"]["code"], -32600, "{r}");
+    drop(early);
+
+    let mut c = Acp2::start(&home, &["--mode", "ask"]);
+    schema.check("InitializeResponse", &c.acp.seen[0]["result"], "initialize");
+    let new = c.call("session/new", json!({"cwd": work}));
+    let sid = new["result"]["sessionId"].as_str().unwrap().to_string();
+    let config = &new["result"]["configOptions"];
+    assert!(config.as_array().unwrap().iter().any(|o| o["configId"] == "mode" && o["currentValue"] == "ask"), "{config}");
+    assert!(new["result"]["availableCommands"].as_array().unwrap().iter().any(|o| o["name"] == "review"));
+
+    // The prompt is answered with its message id once it is in; the turn's end is the session going idle.
+    let at = c.mark();
+    let r = c.call("session/prompt", json!({"sessionId": sid, "prompt": [{"type": "text", "text": "write a.txt"}], "idempotencyKey": "k1"}));
+    let first_id = r["result"]["messageId"].as_str().unwrap_or_else(|| panic!("{r}")).to_string();
+    let idle = c.idle_since(at);
+    assert_eq!(idle["params"]["update"]["stopReason"], "end_turn");
+    let pos = |v: &Value| c.acp.seen.iter().position(|s| s == v).unwrap();
+    assert!(pos(&r) < pos(&idle), "the prompt is answered when its message is in, before the turn ends");
+    assert_eq!(std::fs::read_to_string(work.join("a.txt")).unwrap(), "hi\n");
+    let ups = c.updates(&sid);
+    assert!(ups.iter().any(|u| u["sessionUpdate"] == "user_message" && u["messageId"] == first_id.as_str()));
+    assert!(ups.iter().any(|u| u["sessionUpdate"] == "agent_message_chunk" && u["content"]["text"] == "Writing it."));
+    assert!(ups.iter().any(|u| u["sessionUpdate"] == "tool_call_update" && u["toolCallId"] == "c1" && u["status"] == "completed"));
+    assert!(ups.iter().any(|u| u["sessionUpdate"] == "usage_update"));
+    assert!(!ups.iter().any(|u| u["sessionUpdate"] == "tool_call"), "v1's tool_call is gone in v2");
+
+    // A retry with the same key is the same message, not a second one.
+    let requests_before = seen_requests.lock().unwrap().len();
+    let r = c.call("session/prompt", json!({"sessionId": sid, "prompt": [{"type": "text", "text": "write a.txt"}], "idempotencyKey": "k1"}));
+    assert_eq!(r["result"]["messageId"], first_id.as_str());
+    assert_eq!(seen_requests.lock().unwrap().len(), requests_before);
+
+    // A prompt sent while the model works is taken at its next step, not refused.
+    let at = c.mark();
+    let slow = c.send("session/prompt", json!({"sessionId": sid, "prompt": [{"type": "text", "text": "take your time"}]}));
+    c.update_since(at, |u| u["state"] == "running");
+    let queued = c.send("session/prompt", json!({"sessionId": sid, "prompt": [{"type": "text", "text": "and then this"}]}));
+    let a = c.answer(slow);
+    let b = c.answer(queued);
+    assert!(a["result"]["messageId"].is_string() && b["result"]["messageId"].is_string(), "{a} {b}");
+    let inserted = c.update_since(at, |u| u["sessionUpdate"] == "user_message" && u["content"][0]["text"] == "and then this");
+    assert_eq!(inserted["params"]["update"]["messageId"], b["result"]["messageId"]);
+    let idle = c.idle_since(at);
+    assert_eq!(idle["params"]["update"]["stopReason"], "end_turn");
+    assert!(c.updates(&sid).iter().any(|u| u["sessionUpdate"] == "agent_message_chunk" && u["content"]["text"] == "ok"), "the queued prompt was answered too");
+
+    // A command outside the sandbox: the session waits on the person, who is asked with v2's shape.
+    let at = c.mark();
+    let p = c.send("session/prompt", json!({"sessionId": sid, "prompt": [{"type": "text", "text": "outside please"}]}));
+    let ask = c.acp.until(|v| v["method"] == "session/request_permission");
+    assert_eq!(ask["params"]["subject"]["type"], "command");
+    assert_eq!(ask["params"]["subject"]["cwd"], json!(work));
+    assert!(c.updates(&sid).iter().any(|u| u["state"] == "requires_action"));
+    c.acp.send(json!({"jsonrpc": "2.0", "id": ask["id"], "result": {"outcome": {"outcome": "selected", "optionId": "allow"}}}));
+    c.answer(p);
+    c.idle_since(at);
+    assert!(work.parent().unwrap().join("outside2.txt").exists());
+
+    // Settings, title and the list.
+    let r = c.call("session/set_config_option", json!({"sessionId": sid, "configId": "mode", "type": "id", "value": "auto"}));
+    assert!(r["result"]["configOptions"].as_array().unwrap().iter().any(|o| o["configId"] == "mode" && o["currentValue"] == "auto"), "{r}");
+    let r = c.call("session/set_title", json!({"sessionId": sid, "title": "acp two"}));
+    assert_eq!(r["result"]["title"], "acp two");
+    let list = c.call("session/list", json!({"cwd": work}));
+    let entry = list["result"]["sessions"].as_array().unwrap().iter().find(|s| s["sessionId"] == sid.as_str()).cloned().unwrap();
+    assert_eq!(entry["title"], "acp two");
+    assert!(entry["updatedAt"].as_str().unwrap().ends_with('Z'));
+    schema.check_all(&c.acp.seen, &c.calls);
+    drop(c);
+
+    // Another process resumes it: the same message ids, replay_complete once, then where the session stands.
+    let mut c = Acp2::start(&home, &[]);
+    let r = c.call("session/resume", json!({"sessionId": sid, "cwd": work, "replayFrom": {"type": "start"}}));
+    assert!(r.get("error").is_none(), "{r}");
+    let ups = c.updates(&sid);
+    let complete = ups.iter().position(|u| u["sessionUpdate"] == "replay_complete").expect("replay_complete");
+    assert_eq!(ups.iter().filter(|u| u["sessionUpdate"] == "replay_complete").count(), 1);
+    assert!(ups[..complete].iter().any(|u| u["sessionUpdate"] == "user_message" && u["messageId"] == first_id.as_str()), "{ups:#?}");
+    assert!(ups[..complete].iter().any(|u| u["sessionUpdate"] == "tool_call_update" && u["toolCallId"] == "c1" && u["status"] == "completed"));
+    assert!(ups[complete..].iter().any(|u| u["sessionUpdate"] == "state_update"));
+    let r = c.call("session/prompt", json!({"sessionId": sid, "prompt": [{"type": "text", "text": "write a.txt"}], "idempotencyKey": "k1"}));
+    assert_eq!(r["result"]["messageId"], first_id.as_str(), "the key is kept across a restart");
+
+    // Closed, the session is unknown here, with its id in the error; deleted, it leaves the list.
+    assert_eq!(c.call("session/close", json!({"sessionId": sid}))["result"], json!({}));
+    let r = c.call("session/prompt", json!({"sessionId": sid, "prompt": [{"type": "text", "text": "hi"}]}));
+    assert_eq!(r["error"]["code"], -32002);
+    assert_eq!(r["error"]["data"]["sessionId"], sid.as_str());
+    assert_eq!(c.call("session/delete", json!({"sessionId": sid}))["result"], json!({}));
+    let list = c.call("session/list", json!({}));
+    assert!(!list["result"]["sessions"].as_array().unwrap().iter().any(|s| s["sessionId"] == sid.as_str()));
+    schema.check_all(&c.acp.seen, &c.calls);
+}
+
+#[test]
+fn the_acp_2_schema_check_rejects_what_it_should() {
+    let schema = Schema::load();
+    let ok = json!({"sessionId": "s", "update": {"sessionUpdate": "tool_call_update", "toolCallId": "c1", "status": "completed"}});
+    schema.check("UpdateSessionNotification", &ok, "a good update");
+    for bad in [
+        json!({"update": {"sessionUpdate": "tool_call_update", "toolCallId": "c1"}}),
+        json!({"sessionId": "s", "update": {"sessionUpdate": "tool_call_update"}}),
+        json!({"sessionId": "s", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "x"}}}),
+        json!({"sessionId": "s", "update": {"sessionUpdate": "usage_update", "cost": {"amount": 1.0}}}),
+    ] {
+        let r = std::panic::catch_unwind(|| schema.check("UpdateSessionNotification", &bad, "a bad update"));
+        assert!(r.is_err(), "accepted {bad}");
+    }
+}

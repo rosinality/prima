@@ -1,0 +1,644 @@
+//! ACP version 2 (schema of 2026-12-15, Preview), for a client that asks for it in `initialize`; a client asking
+//! for version 1 gets acp.rs as before, and so do prima's own subagents and its web page.
+//!
+//! What changes for prima: a prompt is answered with its message id as soon as it is in the conversation (a
+//! prompt sent while the model works waits in the session's inbox and is answered when the model takes it), the
+//! turn's end is a `state_update` to idle; every message has an id that is kept in the session's journal, so a
+//! resumed session replays the same ids; modes become config options, with the model and effort beside them;
+//! sessions can be listed, closed, deleted and titled; the meter, notices and compactions have their own updates.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use prima_core::agent::{Event, Queued, Status};
+use prima_core::config::Mode;
+use prima_core::journal::{Entry, Journal, line_id, new_id};
+use prima_core::session::Session;
+use serde_json::{Value, json};
+use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
+
+use crate::acp::{Live, Out, Reply, RpcError, Server, first_line, internal, is_subagent, open, prompt_parts};
+
+/// A v2 session's state on its connection.
+pub struct V2 {
+    /// The session's working directory (a permission request's `cwd`).
+    pub cwd: PathBuf,
+    /// While a resume replays the conversation, live updates wait here.
+    hold: Mutex<Option<Vec<Value>>>,
+    /// Prompts waiting to be answered: by message id, told when the message is in (or why it never will be).
+    waiters: Mutex<HashMap<String, oneshot::Sender<Result<(), String>>>>,
+    /// Idempotency keys of prompts not yet in the journal, and their message ids.
+    keys: Mutex<HashMap<String, String>>,
+    running: AtomicBool,
+    /// Permission requests waiting for the person, withdrawn on cancel.
+    permissions: Mutex<Vec<u64>>,
+    /// The id of the reply the model is writing (the agent's handle).
+    pub reply_id: Mutex<Option<Arc<Mutex<String>>>>,
+    /// The session's config options as last sent, for a resume while a turn holds the agent.
+    config: Mutex<Value>,
+}
+
+impl V2 {
+    pub fn new(cwd: PathBuf) -> Self {
+        Self {
+            cwd,
+            hold: Default::default(),
+            waiters: Default::default(),
+            keys: Default::default(),
+            running: Default::default(),
+            permissions: Default::default(),
+            reply_id: Default::default(),
+            config: Mutex::new(json!([])),
+        }
+    }
+
+    fn send(&self, out: &Out, session: &str, update: Value) {
+        match self.hold.lock().unwrap().as_mut() {
+            Some(held) => held.push(update),
+            None => out.notify(session, update),
+        }
+    }
+
+    fn reply_id(&self) -> String {
+        self.reply_id.lock().unwrap().as_ref().map(|r| r.lock().unwrap().clone()).unwrap_or_default()
+    }
+}
+
+pub fn initialize_result() -> Value {
+    json!({
+        "protocolVersion": crate::acp::PROTOCOL_VERSION_2,
+        "info": {"name": "prima", "title": "prima", "version": env!("CARGO_PKG_VERSION")},
+        "capabilities": {
+            "session": {
+                "prompt": {"image": {}, "embeddedContext": {}},
+                "delete": {},
+                "title": {},
+            },
+        },
+        "authMethods": [],
+    })
+}
+
+/// An unknown session, as v2 reports one.
+pub fn no_session(id: &str, message: &str) -> RpcError {
+    RpcError { code: -32002, message: message.to_string(), data: Some(json!({"sessionId": id})) }
+}
+
+fn text(t: &str) -> Value {
+    json!({"type": "text", "text": t})
+}
+
+fn state(state: &str, stop: Option<&str>, error: Option<&str>) -> Value {
+    let mut u = json!({"sessionUpdate": "state_update", "state": state});
+    if let Some(s) = stop {
+        u["stopReason"] = json!(s);
+    }
+    if let Some(e) = error {
+        u["error"] = json!({"code": -32603, "message": e});
+    }
+    u
+}
+
+fn tool_title(command: &str, escalate: bool) -> String {
+    if escalate { format!("{} (outside the sandbox)", first_line(command)) } else { first_line(command) }
+}
+
+/// What prima's events look like to a v2 client.
+pub fn event(out: &Out, session: &str, st: &V2, current: &Mutex<String>, e: &Event) {
+    let update = match e {
+        Event::Text(t) => json!({"sessionUpdate": "agent_message_chunk", "messageId": st.reply_id(), "content": text(t)}),
+        Event::Thinking(t) => {
+            json!({"sessionUpdate": "agent_thought_chunk", "messageId": format!("t{}", st.reply_id()), "content": text(t)})
+        }
+        Event::Notice(n) => json!({"sessionUpdate": "notice", "severity": "info", "title": n}),
+        Event::Retry { wait_s, reason } => {
+            json!({"sessionUpdate": "notice", "severity": "warning", "title": format!("retrying in {wait_s:.0}s: {reason}")})
+        }
+        Event::Inserted(messages) => {
+            for (id, t) in messages {
+                st.send(out, session, json!({"sessionUpdate": "user_message", "messageId": id, "content": [text(t)]}));
+                if let Some(w) = st.waiters.lock().unwrap().remove(id) {
+                    let _ = w.send(Ok(()));
+                }
+            }
+            return;
+        }
+        Event::ToolStart { id, command, escalate } => {
+            *current.lock().unwrap() = id.clone();
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": id, "name": "bash", "title": tool_title(command, *escalate),
+                   "kind": "execute", "status": "pending", "rawInput": {"command": command, "escalate": escalate}})
+        }
+        Event::ToolDecision { id, ran: true, .. } => json!({"sessionUpdate": "tool_call_update", "toolCallId": id, "status": "in_progress"}),
+        Event::ToolDecision { id, ran: false, how } => json!({"sessionUpdate": "tool_call_update", "toolCallId": id, "status": "failed",
+            "content": [{"type": "content", "content": text(&format!("Not run: {how}"))}]}),
+        Event::ToolEnd { id, result, ok } => json!({"sessionUpdate": "tool_call_update", "toolCallId": id,
+            "status": if *ok { "completed" } else { "failed" }, "content": [{"type": "content", "content": text(result)}]}),
+        Event::Reported(id) => json!({"sessionUpdate": "notice", "severity": "info",
+            "title": format!("subagent {id} reported; its report goes with the next message")}),
+        Event::Usage { used, size, cost_usd } => usage(*used, *size, *cost_usd),
+        Event::Compaction { id, status, summary } => {
+            let mut u = json!({"sessionUpdate": "compaction_update", "compactionId": id, "status": status});
+            if let Some(s) = summary {
+                u["summary"] = json!([text(s)]);
+            }
+            u
+        }
+        Event::Delivered(_) | Event::Meter(_) | Event::TurnEnd { .. } | Event::Subagents(_) => return,
+    };
+    st.send(out, session, update);
+}
+
+fn usage(used: u64, size: Option<u64>, cost: Option<f64>) -> Value {
+    let mut u = json!({"sessionUpdate": "usage_update", "used": used});
+    if let Some(s) = size {
+        u["size"] = json!(s);
+    }
+    if let Some(c) = cost {
+        u["cost"] = json!({"amount": c, "currency": "USD"});
+    }
+    u
+}
+
+/// A command outside the sandbox put to the person: the session waits on them (`requires_action`) meanwhile.
+pub async fn approve(out: &Out, session: &str, st: &V2, tool: &str, command: &str, why: &str) -> Option<bool> {
+    let params = json!({
+        "sessionId": session,
+        "title": format!("Run outside the sandbox: {}", first_line(command)),
+        "description": why,
+        "subject": {"type": "command", "command": command, "cwd": st.cwd, "toolCallId": tool},
+        "options": [
+            {"optionId": "allow", "name": "Run it outside the sandbox", "kind": "allow_once"},
+            {"optionId": "reject", "name": "Refuse", "kind": "reject_once"},
+        ],
+    });
+    st.send(out, session, state("requires_action", None, None));
+    let (id, rx) = out.start_request("session/request_permission", params);
+    st.permissions.lock().unwrap().push(id);
+    let answer = rx.await.ok();
+    st.permissions.lock().unwrap().retain(|p| *p != id);
+    st.send(out, session, state("running", None, None));
+    let answer = answer?;
+    // Only an explicit allow runs it; anything else (cancelled, unknown) is a refusal.
+    Some(answer["result"]["outcome"]["outcome"] == "selected" && answer["result"]["outcome"]["optionId"] == "allow")
+}
+
+fn mode_of(v: &str) -> Option<Mode> {
+    match v {
+        "auto" => Some(Mode::Auto),
+        "ask" => Some(Mode::Ask),
+        "yolo" => Some(Mode::Yolo),
+        _ => None,
+    }
+}
+
+/// The session's settings as config options: the mode, the model and the effort.
+fn config_options(agent: &crate::RealAgent) -> Value {
+    let select = |id: &str, name: &str, category: &str, current: &str, options: Vec<(String, String)>| {
+        json!({"configId": id, "name": name, "category": category, "type": "select", "currentValue": current,
+               "options": options.into_iter().map(|(v, d)| json!({"value": v, "name": v, "description": d})).collect::<Vec<_>>()})
+    };
+    let mut models: Vec<String> = prima_core::provider::known_models(agent.provider_name()).iter().map(|m| m.to_string()).collect();
+    if !models.contains(&agent.model_name) {
+        models.insert(0, agent.model_name.clone());
+    }
+    json!([
+        select("mode", "Mode", "mode", &agent.mode().to_string(), vec![
+            ("auto".into(), "Commands run in the sandbox; leaving it is reviewed by the classifier".into()),
+            ("ask".into(), "Commands run in the sandbox; leaving it is put to you".into()),
+            ("yolo".into(), "No sandbox and no review: every command runs as you".into()),
+        ]),
+        select("model", "Model", "model", &agent.model_name.clone(), models.into_iter().map(|m| (m, String::new())).collect()),
+        select("effort", "Effort", "thought_level", agent.effort(),
+            ["low", "medium", "high", "xhigh", "max"].iter().map(|e| (e.to_string(), String::new())).collect()),
+    ])
+    .as_array()
+    .map(|a| {
+        // Options without a description leave it out.
+        Value::Array(a.iter().cloned().map(|mut o| {
+            for opt in o["options"].as_array_mut().into_iter().flatten() {
+                if opt["description"] == "" {
+                    opt.as_object_mut().unwrap().remove("description");
+                }
+            }
+            o
+        }).collect())
+    })
+    .unwrap()
+}
+
+/// What the person can type with `/`: prima's own and their skills.
+fn available_commands(home: &std::path::Path, cwd: &std::path::Path) -> Value {
+    let mut cmds = vec![
+        json!({"type": "command", "name": "init", "description": "Write or improve AGENTS.md for this repository"}),
+        json!({"type": "command", "name": "review", "description": "Review the uncommitted changes", "input": {"type": "text", "hint": "what to focus on"}}),
+    ];
+    for s in prima_core::skills::skills(home, cwd).into_iter().filter(|s| s.user_invocable) {
+        cmds.push(json!({"type": "command", "name": s.name, "description": s.description, "input": {"type": "text", "hint": "arguments"}}));
+    }
+    Value::Array(cmds)
+}
+
+async fn session_setup(live: &Live) -> (Value, Value) {
+    let agent = live.agent.lock().await;
+    let config = config_options(&agent);
+    *live.v2.as_ref().unwrap().config.lock().unwrap() = config.clone();
+    (config, available_commands(&agent.home, &agent.workdir))
+}
+
+/// Seconds since 1970 as RFC 3339 (UTC).
+fn rfc3339(t: std::time::SystemTime) -> String {
+    let secs = t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // Howard Hinnant's civil_from_days.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rem / 3600, rem % 3600 / 60, rem % 60)
+}
+
+/// A session's conversation from its journal, as v2's whole-message upserts, with the ids it was shown with.
+/// A decision or result patches the latest call with its id (ids can repeat).
+fn replay(out: &Out, session: &str, journal: &Journal) {
+    let mut updates: Vec<Value> = Vec::new();
+    let mut calls: HashMap<String, usize> = HashMap::new();
+    for (n, e) in journal.entries() {
+        match e {
+            Entry::User { text: t, id, .. } => updates.push(
+                json!({"sessionUpdate": "user_message", "messageId": id.unwrap_or_else(|| line_id(n)), "content": [text(&t)]}),
+            ),
+            Entry::Assistant { text: t, id } => updates.push(
+                json!({"sessionUpdate": "agent_message", "messageId": id.unwrap_or_else(|| line_id(n)), "content": [text(&t)]}),
+            ),
+            Entry::Call { id, input } => {
+                let command = input["command"].as_str().unwrap_or_default();
+                calls.insert(id.clone(), updates.len());
+                updates.push(json!({"sessionUpdate": "tool_call_update", "toolCallId": id, "name": "bash",
+                    "title": tool_title(command, input["escalate"].as_bool().unwrap_or(false)), "kind": "execute",
+                    "status": "completed", "rawInput": input}));
+            }
+            Entry::Decision { id, ran: false, how } => {
+                if let Some(u) = calls.get(&id).map(|i| &mut updates[*i]) {
+                    u["status"] = json!("failed");
+                    u["content"] = json!([{"type": "content", "content": text(&format!("Not run: {how}"))}]);
+                }
+            }
+            Entry::Result { id, output, ok } => {
+                // A refusal already says why it did not run.
+                if let Some(u) = calls.get(&id).map(|i| &mut updates[*i])
+                    && u["status"] != "failed"
+                {
+                    u["status"] = json!(if ok { "completed" } else { "failed" });
+                    u["content"] = json!([{"type": "content", "content": text(&output)}]);
+                }
+            }
+            Entry::Compaction { id, summary, .. } => updates.push(
+                json!({"sessionUpdate": "compaction_update", "compactionId": id, "status": "completed", "summary": [text(&summary)]}),
+            ),
+            // Notices are not replayed.
+            Entry::Note { .. } | Entry::Decision { .. } | Entry::Rewind { .. } | Entry::Reset => {}
+        }
+    }
+    for u in updates {
+        out.notify(session, u);
+    }
+}
+
+fn live_session(server: &Server, id: &str) -> Result<Arc<Live>, RpcError> {
+    server.sessions.lock().unwrap().get(id).cloned().ok_or_else(|| no_session(id, &format!("no session {id}")))
+}
+
+/// A prompt on its way in.
+struct Prompt {
+    text: String,
+    attached: Vec<prima_core::agent::Attachment>,
+    person: bool,
+    id: String,
+    key: Option<String>,
+}
+
+/// Run what the session has to do: the prompt *first* when there is one, then whatever waits in its inbox, as long
+/// as there is something; each round ends with the session idle and why.
+async fn run_turns(out: Out, session: String, live: Arc<Live>, mut first: Option<Prompt>) {
+    let st = live.v2.clone().unwrap();
+    loop {
+        let mut agent = live.agent.clone().lock_owned().await;
+        if first.is_none() && live.inbox.lock().unwrap().is_empty() {
+            return;
+        }
+        let token = {
+            let mut c = live.cancel.lock().unwrap();
+            *c = CancellationToken::new();
+            c.clone()
+        };
+        st.running.store(true, Ordering::SeqCst);
+        st.send(&out, &session, state("running", None, None));
+        let mut result = match first.take() {
+            Some(Prompt { text, attached, person, id, key }) => {
+                let r = agent.submit_message(&text, &attached, person, id.clone(), key, &token).await;
+                if let Err(e) = &r
+                    && let Some(w) = st.waiters.lock().unwrap().remove(&id)
+                {
+                    // It never went in: the prompt itself fails.
+                    let _ = w.send(Err(format!("{e:#}")));
+                }
+                r.map(Some)
+            }
+            None => agent.continue_queued(&token).await,
+        };
+        while let Ok(Some((Status::Done, _))) = result {
+            match agent.continue_queued(&token).await {
+                Ok(None) => break,
+                r => result = r,
+            }
+        }
+        let update = match &result {
+            Ok(Some((status, reply))) => match status {
+                Status::Done => state("idle", Some("end_turn"), None),
+                Status::Interrupted => state("idle", Some("cancelled"), None),
+                Status::Refused => state("idle", Some("refusal"), None),
+                Status::MaxTurns => state("idle", Some("max_turn_requests"), None),
+                Status::ContextFull => state("idle", Some("max_tokens"), None),
+                Status::MaxCost => {
+                    st.send(&out, &session, json!({"sessionUpdate": "notice", "severity": "warning", "title": reply}));
+                    state("idle", Some("max_turn_requests"), None)
+                }
+                Status::Error => state("idle", Some("error"), Some(reply)),
+            },
+            Ok(None) => state("idle", Some("end_turn"), None),
+            Err(e) => state("idle", Some("error"), Some(&format!("{e:#}"))),
+        };
+        st.running.store(false, Ordering::SeqCst);
+        st.send(&out, &session, update);
+        drop(agent);
+    }
+}
+
+pub async fn handle(method: &str, params: Value, server: &Server) -> Reply {
+    let out = &server.out;
+    let sid = params["sessionId"].as_str().unwrap_or_default().to_string();
+    match method {
+        "session/new" => {
+            check_setup(&params)?;
+            let (id, live) = open(server, &params, false, true).await?;
+            apply_initial_options(&live, &params).await?;
+            let (config, commands) = session_setup(&live).await;
+            Ok(json!({"sessionId": id, "configOptions": config, "availableCommands": commands}))
+        }
+        "session/resume" => {
+            check_setup(&params)?;
+            let replay_from = &params["replayFrom"];
+            let replay_all = match replay_from["type"].as_str() {
+                _ if replay_from.is_null() => false,
+                Some("start") => true,
+                _ => return Err((-32602, "replayFrom: only {\"type\": \"start\"} is known".to_string()).into()),
+            };
+            let open_already = server.sessions.lock().unwrap().get(&sid).cloned();
+            let live = match open_already {
+                Some(l) => l,
+                None => {
+                    let (_, l) = Box::pin(open(server, &params, true, true)).await?;
+                    l
+                }
+            };
+            let st = live.v2.clone().ok_or_else(|| no_session(&sid, "the session is open on a version 1 connection"))?;
+            let session = Session::open(&server.home, &sid).map_err(|e| no_session(&sid, &format!("{e:#}")))?;
+            *st.hold.lock().unwrap() = Some(Vec::new());
+            if replay_all {
+                replay(out, &sid, &Journal::new(&session.state_dir()));
+                out.notify(&sid, json!({"sessionUpdate": "replay_complete"}));
+            }
+            // Where the session is now.
+            let running = st.running.load(Ordering::SeqCst);
+            out.notify(&sid, if running { state("running", None, None) } else { state("idle", Some("end_turn"), None) });
+            let mut info = json!({"sessionUpdate": "session_info_update"});
+            if let Some(t) = session.title().or_else(|| session.first_message()) {
+                info["title"] = json!(t);
+            }
+            if let Ok(m) = std::fs::metadata(session.transcript_path()).and_then(|m| m.modified()) {
+                info["updatedAt"] = json!(rfc3339(m));
+            }
+            out.notify(&sid, info);
+            let (config, commands) = match live.agent.try_lock() {
+                Ok(agent) => {
+                    let t = &agent.meter.totals;
+                    out.notify(&sid, usage(agent.context_estimate(), agent.context_window(), t.cost_known.then_some(t.cost_usd)));
+                    let c = config_options(&agent);
+                    *st.config.lock().unwrap() = c.clone();
+                    (c, available_commands(&agent.home, &agent.workdir))
+                }
+                Err(_) => (st.config.lock().unwrap().clone(), available_commands(&server.home, &st.cwd)),
+            };
+            for u in st.hold.lock().unwrap().take().unwrap_or_default() {
+                out.notify(&sid, u);
+            }
+            Ok(json!({"configOptions": config, "availableCommands": commands}))
+        }
+        "session/list" => {
+            let cwd = params["cwd"].as_str().map(PathBuf::from);
+            let skip = match params["cursor"].as_str() {
+                None => 0,
+                Some(c) => c.strip_prefix("o").and_then(|n| n.parse::<usize>().ok()).ok_or((-32602, "unknown cursor".to_string()))?,
+            };
+            const PAGE: usize = 50;
+            let all = Session::list(&server.home, cwd.as_deref());
+            let sessions: Vec<Value> = all
+                .iter()
+                .skip(skip)
+                .take(PAGE)
+                .map(|i| json!({"sessionId": i.session.id, "cwd": i.workdir, "title": i.name(), "updatedAt": rfc3339(i.used)}))
+                .collect();
+            let mut r = json!({"sessions": sessions});
+            if all.len() > skip + PAGE {
+                r["nextCursor"] = json!(format!("o{}", skip + PAGE));
+            }
+            Ok(r)
+        }
+        "session/close" => {
+            close(server, &sid).await;
+            Ok(json!({}))
+        }
+        "session/delete" => {
+            let session = Session::open(&server.home, &sid).map_err(|e| no_session(&sid, &format!("{e:#}")))?;
+            close(server, &sid).await;
+            session.trash(&server.home).map_err(internal)?;
+            Ok(json!({}))
+        }
+        "session/set_title" => {
+            let title = params["title"].as_str().ok_or((-32602, "title is required".to_string()))?.trim().to_string();
+            let session = Session::open(&server.home, &sid).map_err(|e| no_session(&sid, &format!("{e:#}")))?;
+            session.set_title(&title).map_err(internal)?;
+            if let Some(st) = server.sessions.lock().unwrap().get(&sid).and_then(|l| l.v2.clone()) {
+                st.send(out, &sid, json!({"sessionUpdate": "session_info_update", "title": title}));
+            }
+            Ok(json!({"title": title}))
+        }
+        "session/prompt" => prompt(server, &sid, &params).await,
+        "session/cancel" => {
+            if let Ok(l) = live_session(server, &sid) {
+                cancel(out, &l);
+            }
+            Ok(Value::Null)
+        }
+        "session/set_config_option" => {
+            let live = live_session(server, &sid)?;
+            let value = params["value"].as_str().ok_or((-32602, "value must be a string".to_string()))?;
+            let mut agent = live.agent.lock().await;
+            match params["configId"].as_str() {
+                Some("mode") => {
+                    let mode = mode_of(value).ok_or((-32602, format!("unknown mode {value:?}")))?;
+                    if mode != Mode::Yolo && !prima_core::sandbox::available() {
+                        return Err((-32603, "no sandbox on this system".to_string()).into());
+                    }
+                    agent.set_mode(mode);
+                }
+                Some("model") => agent.set_model(value).map_err(|e| (-32602, format!("{e:#}")))?,
+                Some("effort") => agent.set_effort(value).map_err(|e| (-32602, format!("{e:#}")))?,
+                other => return Err((-32602, format!("unknown config option {other:?}")).into()),
+            }
+            let config = config_options(&agent);
+            *live.v2.as_ref().unwrap().config.lock().unwrap() = config.clone();
+            Ok(json!({"configOptions": config}))
+        }
+        // Nothing prima runs advertises a way to cancel it on its own yet.
+        "tool_call/cancel" | "terminal/cancel" => Err((-32602, "this item cannot be cancelled on its own".to_string()).into()),
+        "$/cancel_request" => Ok(Value::Null),
+        m if m.starts_with("_prima/") => Box::pin(crate::acp::handle(method, params, server)).await,
+        _ => Err((-32601, format!("prima does not handle {method}")).into()),
+    }
+}
+
+/// What prima does not take at session setup: MCP servers (prima reaches the person's own through commands) and
+/// additional directories.
+fn check_setup(params: &Value) -> Result<(), RpcError> {
+    if params["mcpServers"].as_array().is_some_and(|a| !a.is_empty()) {
+        return Err((-32602, "prima does not take MCP servers from the client; it reaches the person's own (prima mcp add) through commands".to_string()).into());
+    }
+    if params["additionalDirectories"].as_array().is_some_and(|a| !a.is_empty()) {
+        return Err((-32602, "additional directories are not supported".to_string()).into());
+    }
+    Ok(())
+}
+
+async fn apply_initial_options(live: &Live, params: &Value) -> Result<(), RpcError> {
+    let Some(options) = params["configOptions"].as_array() else { return Ok(()) };
+    let mut agent = live.agent.lock().await;
+    for o in options {
+        let value = o["value"].as_str().unwrap_or_default();
+        match o["configId"].as_str() {
+            Some("mode") => agent.set_mode(mode_of(value).ok_or((-32602, format!("unknown mode {value:?}")))?),
+            Some("model") => agent.set_model(value).map_err(|e| (-32602, format!("{e:#}")))?,
+            Some("effort") => agent.set_effort(value).map_err(|e| (-32602, format!("{e:#}")))?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Stop the turn, withdraw what waits on the person, and drop prompts not yet in.
+fn cancel(out: &Out, live: &Live) {
+    live.cancel.lock().unwrap().cancel();
+    let st = live.v2.as_ref().unwrap();
+    for id in std::mem::take(&mut *st.permissions.lock().unwrap()) {
+        out.withdraw(id, json!({"result": {"outcome": {"outcome": "cancelled"}}}));
+    }
+}
+
+async fn close(server: &Server, id: &str) {
+    let Some(live) = server.sessions.lock().unwrap().get(id).cloned() else { return };
+    cancel(&server.out, &live);
+    let st = live.v2.clone().unwrap();
+    // Prompts not yet in never will be.
+    let pending: Vec<Queued> = std::mem::take(&mut *live.inbox.lock().unwrap());
+    for q in pending {
+        if let Some(w) = q.id.and_then(|i| st.waiters.lock().unwrap().remove(&i)) {
+            let _ = w.send(Err("the session was closed".into()));
+        }
+    }
+    let mut agent = live.agent.lock().await;
+    if let Some(m) = agent.manager() {
+        for c in m.info().into_iter().filter(|c| c.state != "stopped") {
+            let _ = m.stop(&c.id).await;
+        }
+    }
+    drop(agent);
+    server.sessions.lock().unwrap().remove(id);
+}
+
+async fn prompt(server: &Server, sid: &str, params: &Value) -> Reply {
+    let live = live_session(server, sid)?;
+    let st = live.v2.clone().unwrap();
+    let blocks = params["prompt"].as_array().cloned().unwrap_or_default();
+    if blocks.is_empty() {
+        return Err((-32602, "prompt needs at least one content block".to_string()).into());
+    }
+    if let Some(b) = blocks.iter().find(|b| !matches!(b["type"].as_str(), Some("text" | "image" | "resource" | "resource_link"))) {
+        return Err((-32602, format!("content of type {} is not supported", b["type"])).into());
+    }
+    let key = match &params["idempotencyKey"] {
+        Value::Null => None,
+        Value::String(k) if (1..=255).contains(&k.chars().count()) => Some(k.clone()),
+        _ => return Err((-32602, "idempotencyKey must be 1 to 255 characters".to_string()).into()),
+    };
+    // A retry: the message it already is.
+    let journal = Journal::new(&Session::open(&server.home, sid).map_err(|e| no_session(sid, &format!("{e:#}")))?.state_dir());
+    let id = {
+        let mut keys = st.keys.lock().unwrap();
+        if let Some(k) = &key
+            && let Some(existing) = keys.get(k).cloned().or_else(|| journal.message_for_key(k))
+        {
+            return Ok(json!({"messageId": existing}));
+        }
+        let id = new_id("u");
+        if let Some(k) = &key {
+            keys.insert(k.clone(), id.clone());
+        }
+        id
+    };
+    let (text, attached) = prompt_parts(&blocks);
+    let person = !is_subagent() || params["_meta"]["prima/from"] == "person";
+    let (tx, rx) = oneshot::channel();
+    st.waiters.lock().unwrap().insert(id.clone(), tx);
+    let (out, session) = (server.out.clone(), sid.to_string());
+    match live.agent.clone().try_lock_owned() {
+        Ok(guard) => {
+            drop(guard);
+            tokio::spawn(run_turns(out, session, live.clone(), Some(Prompt { text, attached, person, id: id.clone(), key: key.clone() })));
+        }
+        Err(_) => {
+            // Busy: the model takes it at its next step, and it is answered then.
+            live.inbox.lock().unwrap().push(Queued { text, person, id: Some(id.clone()), key: key.clone(), attached });
+            tokio::spawn(run_turns(out, session, live.clone(), None));
+        }
+    }
+    let inserted = rx.await;
+    if let Some(k) = &key {
+        st.keys.lock().unwrap().remove(k);
+    }
+    match inserted {
+        Ok(Ok(())) => Ok(json!({"messageId": id})),
+        Ok(Err(why)) => Err((-32603, why).into()),
+        Err(_) => Err((-32800, "the prompt was withdrawn before the model took it".to_string()).into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rfc3339_dates() {
+        let t = |s: u64| rfc3339(std::time::UNIX_EPOCH + std::time::Duration::from_secs(s));
+        assert_eq!(t(0), "1970-01-01T00:00:00Z");
+        assert_eq!(t(951_782_400), "2000-02-29T00:00:00Z");
+        assert_eq!(t(1_796_666_112), "2026-12-07T17:55:12Z");
+    }
+}

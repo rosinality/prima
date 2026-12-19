@@ -664,7 +664,7 @@ async fn queued_messages_reach_the_model_at_its_next_step_and_are_the_persons() 
     let steps = vec![
         // While the first command is being decided, the person sends one more message.
         check(
-            move |_| i2.lock().unwrap().as_ref().unwrap().lock().unwrap().push(prima_core::agent::Queued { text: "also run the tests".into(), person: true }),
+            move |_| i2.lock().unwrap().as_ref().unwrap().lock().unwrap().push(prima_core::agent::Queued { text: "also run the tests".into(), person: true, ..Default::default() }),
             fake::bash("t1", json!({"command": "true"})),
         ),
         check(
@@ -673,7 +673,7 @@ async fn queued_messages_reach_the_model_at_its_next_step_and_are_the_persons() 
                 assert_eq!(blocks[0]["type"], "tool_result");
                 assert_eq!(blocks.last().unwrap()["text"], "also run the tests", "{blocks:?}");
                 // Queued while this reply is written: the turn goes on with it.
-                i3.lock().unwrap().as_ref().unwrap().lock().unwrap().push(prima_core::agent::Queued { text: "and one more".into(), person: true });
+                i3.lock().unwrap().as_ref().unwrap().lock().unwrap().push(prima_core::agent::Queued { text: "and one more".into(), person: true, ..Default::default() });
             },
             fake::text("ok"),
         ),

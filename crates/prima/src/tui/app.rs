@@ -367,6 +367,8 @@ impl App {
             Event::Delivered(texts) => self.items.extend(texts.into_iter().map(Item::User)),
             Event::Subagents(list) => self.subagents = list,
             Event::Reported(id) => self.items.push(Item::Notice(format!("subagent {id} reported"))),
+            // The meter line and notices already say these.
+            Event::Inserted(_) | Event::Usage { .. } | Event::Compaction { .. } => {}
             Event::TurnEnd { status, reply } => {
                 self.busy = false;
                 match status {
@@ -1069,7 +1071,7 @@ impl App {
         self.sent.push(text.clone());
         if self.busy {
             // Given to the model at its next step.
-            self.queued.lock().unwrap().push(prima_core::agent::Queued { text, person: true });
+            self.queued.lock().unwrap().push(prima_core::agent::Queued { text, person: true, ..Default::default() });
             return Action::None;
         }
         self.scroll = 0;

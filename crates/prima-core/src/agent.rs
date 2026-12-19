@@ -38,6 +38,12 @@ pub enum Event {
     Retry { wait_s: f64, reason: String },
     /// Messages the person queued while the model worked, now given to it.
     Delivered(Vec<String>),
+    /// Messages now in the conversation, as (id, text): an editor's prompt is answered with its id then.
+    Inserted(Vec<(String, String)>),
+    /// What the context holds and the session has cost (subagents included), after each step.
+    Usage { used: u64, size: Option<u64>, cost_usd: Option<f64> },
+    /// A compaction starting (`in_progress`) or ending (`completed`, `failed`), with the summary when it worked.
+    Compaction { id: String, status: &'static str, summary: Option<String> },
     /// The session's subagents, whenever one changes.
     Subagents(Vec<crate::subagents::Info>),
     /// A subagent finished a turn; its report waits for the model.
@@ -81,6 +87,10 @@ pub struct Agent<M: Model, R: Reviewer> {
     /// The transcript, in the provider's own format.
     pub messages: Vec<Value>,
     journal: crate::journal::Journal,
+    /// The id and idempotency key the next message submitted goes in with (an editor's prompt).
+    message_meta: Option<(String, Option<String>)>,
+    /// The id of the reply the model is writing: set before each request, read by an editor as the text streams.
+    reply_id: Arc<std::sync::Mutex<String>>,
     saved_sha: String,
     edited_pending: bool,
     system: String,
@@ -170,6 +180,8 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
             ledger,
             messages,
             journal,
+            message_meta: None,
+            reply_id: Default::default(),
             saved_sha: String::new(),
             edited_pending: false,
             system,
@@ -216,6 +228,11 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
     fn decided(&self, id: String, ran: bool, how: String) {
         self.record(crate::journal::Entry::Decision { id: id.clone(), ran, how: how.clone() });
         self.emit(Event::ToolDecision { id, ran, how });
+    }
+
+    fn emit_usage(&self) {
+        let t = &self.meter.totals;
+        self.emit(Event::Usage { used: self.context_estimate(), size: self.context_window, cost_usd: t.cost_known.then_some(t.cost_usd) });
     }
 
     /// Results for calls left without one, recorded as interrupted.
@@ -453,9 +470,12 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
     async fn compact(&mut self, cancel: &CancellationToken) -> Result<bool> {
         let dialect = self.model.dialect();
         let before = self.context_estimate();
-        let fail = |a: &mut Self, why: String| {
+        let compaction_id = crate::journal::new_id("c");
+        let cid = compaction_id.clone();
+        let fail = move |a: &mut Self, why: String| {
             a.compact_after = before + before / 10;
             a.emit(Event::Notice(format!("compaction skipped: {why}; the transcript is unchanged")));
+            a.emit(Event::Compaction { id: cid.clone(), status: "failed", summary: None });
             Ok(false)
         };
         // What replaces the summarized part: the context block again, and a summary of up to ~1,000 tokens. No cut
@@ -465,6 +485,7 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
             return Ok(false);
         };
         self.emit(Event::Notice(format!("compacting the context (~{} tokens)…", crate::meter::group(before))));
+        self.emit(Event::Compaction { id: compaction_id.clone(), status: "in_progress", summary: None });
         let old = compaction::render_old(dialect, &self.messages[..k]);
         let prompt = compaction::prompt(&self.home);
         let decided = match self.cfg.hooks.before_compact.clone() {
@@ -525,12 +546,16 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
         self.edited_pending = true;
         self.last_ctx = None;
         self.save()?;
-        self.notice_kept(format!(
+        let text = format!(
             "context compacted: ~{} → ~{} tokens ({k} earlier items summarized; original in {})",
             crate::meter::group(before),
             crate::meter::group(self.context_estimate()),
             archive.display()
-        ));
+        );
+        self.record(crate::journal::Entry::Compaction { id: compaction_id.clone(), text: text.clone(), summary: summary.to_string() });
+        self.emit(Event::Notice(text));
+        self.emit(Event::Compaction { id: compaction_id, status: "completed", summary: Some(summary.to_string()) });
+        self.emit_usage();
         Ok(true)
     }
 
@@ -639,6 +664,43 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
         }
     }
 
+    /// The id of the reply being written, for an interface that shows the text as it streams.
+    pub fn reply_id_handle(&self) -> Arc<std::sync::Mutex<String>> {
+        self.reply_id.clone()
+    }
+
+    /// The journal, for an interface that replays the conversation with its ids.
+    pub fn journal(&self) -> &crate::journal::Journal {
+        &self.journal
+    }
+
+    /// A message with the id (and idempotency key) an editor gave it.
+    pub async fn submit_message(
+        &mut self,
+        typed: &str,
+        attached: &[Attachment],
+        person: bool,
+        id: String,
+        key: Option<String>,
+        cancel: &CancellationToken,
+    ) -> Result<(Status, String)> {
+        self.message_meta = Some((id, key));
+        self.submit_from(typed, attached, person, cancel).await
+    }
+
+    fn push_attached(&mut self, attached: &[Attachment]) {
+        for a in attached {
+            match a {
+                Attachment::Text(t) => self.push_user_text(t),
+                Attachment::Image { media_type, data } => {
+                    use base64::Engine;
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(data);
+                    self.model.dialect().push_user_image(&mut self.messages, media_type, &b64);
+                }
+            }
+        }
+    }
+
     /// Where messages sent while the model works go; the interface adds to it and may take the last one back
     /// until the model reads them.
     pub fn inbox(&self) -> Arc<std::sync::Mutex<Vec<Queued>>> {
@@ -652,19 +714,23 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
         if queued.is_empty() {
             return Ok(false);
         }
+        let mut ids = Vec::new();
         for q in &queued {
+            let id = q.id.clone().unwrap_or_else(|| crate::journal::new_id("u"));
+            self.push_attached(&q.attached);
             if q.person {
                 let (text, ledger_text) = self.person_text(&q.text);
                 self.ledger.append(Entry::User { text: ledger_text })?;
                 self.push_user_text(&text);
-                self.record(crate::journal::Entry::User { text: q.text.clone() });
             } else {
                 self.ledger.append(Entry::Delegated { text: q.text.clone() })?;
-                self.record(crate::journal::Entry::User { text: q.text.clone() });
                 self.push_user_text(&format!("[from the agent that started you]\n{}", q.text));
             }
+            self.record(crate::journal::Entry::User { text: q.text.clone(), id: Some(id.clone()), key: q.key.clone() });
+            ids.push((id, q.text.clone()));
         }
         self.save()?;
+        self.emit(Event::Inserted(ids));
         self.emit(Event::Delivered(queued.into_iter().filter(|q| q.person).map(|q| q.text).collect()));
         Ok(true)
     }
@@ -719,19 +785,12 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
         for n in std::mem::take(&mut self.notes) {
             self.push_user_text(&n);
         }
-        for a in attached {
-            match a {
-                Attachment::Text(t) => self.push_user_text(t),
-                Attachment::Image { media_type, data } => {
-                    use base64::Engine;
-                    let b64 = base64::engine::general_purpose::STANDARD.encode(data);
-                    self.model.dialect().push_user_image(&mut self.messages, media_type, &b64);
-                }
-            }
-        }
+        self.push_attached(attached);
         self.push_user_text(text);
         let journal_at = self.journal.len();
-        self.record(crate::journal::Entry::User { text: typed.to_string() });
+        let (id, key) = self.message_meta.take().unwrap_or_else(|| (crate::journal::new_id("u"), None));
+        self.record(crate::journal::Entry::User { text: typed.to_string(), id: Some(id.clone()), key });
+        self.emit(Event::Inserted(vec![(id, typed.to_string())]));
         let images = attached.iter().filter(|a| matches!(a, Attachment::Image { .. })).count();
         if images > 0 {
             self.record(crate::journal::Entry::Note { text: format!("{images} image(s) attached") });
@@ -784,6 +843,7 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
                 }
             }
             self.meter.totals.turn += 1;
+            *self.reply_id.lock().unwrap() = crate::journal::new_id("a");
             let resp = match self.call(cancel).await {
                 Ok(r) => r,
                 Err(e) if e.status == 499 => return Ok((Status::Interrupted, String::new())),
@@ -851,7 +911,10 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
             self.messages.extend(resp.items.iter().cloned());
             for shown in self.model.dialect().display(&resp.items) {
                 match shown {
-                    Shown::Assistant(text) if !text.trim().is_empty() => self.record(crate::journal::Entry::Assistant { text }),
+                    Shown::Assistant(text) if !text.trim().is_empty() => {
+                        let id = Some(self.reply_id.lock().unwrap().clone());
+                        self.record(crate::journal::Entry::Assistant { text, id })
+                    }
                     Shown::Call { id, input, .. } => self.record(crate::journal::Entry::Call { id, input }),
                     _ => {}
                 }
@@ -914,6 +977,7 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
             self.model.dialect().push_results(&mut self.messages, &results, Some(&line));
             self.save()?;
             self.emit(Event::Meter(line));
+            self.emit_usage();
             if !cancel.is_cancelled() {
                 self.deliver_queued()?;
                 self.deliver_reports()?;
@@ -1323,9 +1387,15 @@ pub struct ExternalLimits {
 
 /// A message sent while the model works: its text, and whether it is the person's (else the parent agent's).
 #[derive(Debug, Clone, PartialEq)]
+#[derive(Default)]
 pub struct Queued {
     pub text: String,
     pub person: bool,
+    /// The message's id and idempotency key, when an editor gave the message one (ACP).
+    pub id: Option<String>,
+    pub key: Option<String>,
+    /// Images and files that go with it, for the model only.
+    pub attached: Vec<Attachment>,
 }
 
 pub fn bash_tool() -> ToolSpec {
