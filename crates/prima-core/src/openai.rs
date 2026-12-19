@@ -71,9 +71,14 @@ impl Model for OpenAi {
         &ResponsesDialect
     }
 
-    async fn send(&self, req: &Request<'_>, on_event: EventSink<'_>) -> Result<ModelResponse, ApiError> {
+    fn request_body(&self, req: &Request<'_>) -> Option<Value> {
         let mut body = body(req);
         body["stream"] = json!(true);
+        Some(body)
+    }
+
+    async fn send(&self, req: &Request<'_>, on_event: EventSink<'_>) -> Result<ModelResponse, ApiError> {
+        let body = self.request_body(req).unwrap();
         let resp = self
             .client
             .post(format!("{}/responses", self.base))

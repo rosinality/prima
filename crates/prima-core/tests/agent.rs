@@ -170,6 +170,17 @@ async fn the_model_edits_its_transcript_from_a_sandboxed_command() {
     let (status, _) = a.submit("a long noisy request", &CancellationToken::new()).await.unwrap();
     assert_eq!(status, Status::Done);
     assert!(events.lock().unwrap().iter().any(|e| matches!(e, Event::Notice(n) if n.contains("transcript edited"))));
+    // The trace has each request exactly as the model got it, and the edit with what it removed.
+    let r = prima_core::calltrace::Reader::open(&prima_core::calltrace::dir(&a.session.state_dir()));
+    let sent = a.model().requests();
+    assert_eq!(r.requests.len(), sent.len());
+    for (i, body) in sent.iter().enumerate() {
+        assert_eq!(r.body(i as u64 + 1).as_ref(), Some(body));
+        assert!(r.check(i as u64 + 1));
+    }
+    assert_eq!(r.edits.len(), 1);
+    assert!(!r.edits[0]["removed"].as_array().unwrap().is_empty(), "{:?}", r.edits);
+    assert_eq!(r.responses.len(), sent.len());
 }
 
 #[tokio::test]

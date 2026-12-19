@@ -596,6 +596,7 @@ grep() { ugrep -G -I --hidden --ignore-files --exclude-dir=.git "$@"; }   # `com
 ~/.prima/sessions/<id>/context/outputs/          full output of every command
 ~/.prima/sessions/<id>/state/                     ledger, meter, provider, last accepted transcript: harness only
 ~/.prima/sessions/<id>/state/journal.jsonl         what you were shown: the history a resumed session redraws
+~/.prima/sessions/<id>/state/trace/                what each request to the model sent, exactly, and what came back
 ~/.prima/snapshots/<folder>/                       the folder's snapshots for /undo and /diff (a bare git repository)
 ~/.prima/trash/sessions/                           sessions deleted from /resume
 ```
@@ -606,6 +607,19 @@ output, and notes for edits, compactions and subagent reports), and it only grow
 `/fork` and an editor's `session/load` show it, so what the model dropped from its context is still there for you.
 It is out of the model's reach. A rewind appends a marker rather than rewriting it. Sessions from before it get one
 from their transcript when first opened.
+
+### The call trace
+
+Every request to the model is kept as it was sent, with what came back and each change to the context (the model's
+edits, compactions, rewinds), in the session's `state/trace/`: out of the model's reach, since it holds what the
+model removed from its context. Each distinct item is stored once, so a long session costs little more than its
+transcript. Only bodies are kept, never headers or keys.
+
+```sh
+prima trace [ID]                  # one line per request (this folder's latest session unless named), edits between
+prima trace ID --request 12       # request 12 exactly as sent (-o FILE to save it)
+prima trace ID --verify           # check that every request rebuilds to the bytes that were sent
+```
 
 ## What is and isn't covered
 

@@ -215,6 +215,10 @@ pub type EventSink<'a> = &'a (dyn Fn(StreamEvent) + Send + Sync);
 pub trait Model: Send + Sync {
     fn dialect(&self) -> &dyn Dialect;
     async fn send(&self, req: &Request<'_>, on_event: EventSink<'_>) -> Result<ModelResponse, ApiError>;
+    /// The body `send` sends for *req*, exactly (for the call trace); none where there is no wire.
+    fn request_body(&self, _req: &Request<'_>) -> Option<Value> {
+        None
+    }
 }
 
 /// Parse tool-call arguments given as a JSON string.
@@ -307,5 +311,8 @@ impl Model for Box<dyn Model> {
     }
     async fn send(&self, req: &Request<'_>, on_event: EventSink<'_>) -> Result<ModelResponse, ApiError> {
         (**self).send(req, on_event).await
+    }
+    fn request_body(&self, req: &Request<'_>) -> Option<Value> {
+        (**self).request_body(req)
     }
 }

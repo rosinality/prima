@@ -58,6 +58,10 @@ impl Model for Scripted {
         &AnthropicDialect
     }
 
+    fn request_body(&self, req: &Request<'_>) -> Option<Value> {
+        Some(anthropic::body(req).0)
+    }
+
     async fn send(&self, req: &Request<'_>, on_event: EventSink<'_>) -> Result<ModelResponse, ApiError> {
         let (body, betas) = anthropic::body(req);
         self.requests.lock().unwrap().push((body.clone(), betas.iter().map(|s| s.to_string()).collect()));

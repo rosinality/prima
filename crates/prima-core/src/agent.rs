@@ -216,6 +216,8 @@ pub struct Agent<M: Model, R: Reviewer> {
     changes_from: Option<String>,
     /// Rewind points of messages taken mid-turn, written after the current message's own (still being taken).
     later_records: Vec<crate::snapshot::Record>,
+    /// What each request to the model sent and got back (`state/trace/`, out of the model's reach).
+    trace: crate::calltrace::Trace,
     /// The proxy for the hosts the person listed (`[sandbox] allow_hosts`): its rules and the port commands reach
     /// it at. None when none are listed.
     proxy: Option<(Arc<crate::netproxy::Rules>, u16)>,
@@ -305,6 +307,7 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
         }
         let context_window = cfg.context_window.or_else(|| provider::context_window(&spec.model));
         let mcp = crate::mcp_pool::Pool::new(home.clone(), paths_for(&session, &workdir, &home), cfg.sandbox.clone(), secret_envs_of(&cfg));
+        let session_state = session.state_dir();
         let mut a = Self {
             meter: Meter::new(meta.totals),
             model_name: spec.model.clone(),
@@ -323,6 +326,7 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
             running_call: Default::default(),
             changes_from: None,
             later_records: Vec::new(),
+            trace: crate::calltrace::Trace::open(crate::calltrace::dir(&session_state)),
             proxy: None,
             mcp,
             reply_id: Default::default(),
@@ -520,6 +524,11 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
         Ok(())
     }
 
+    /// The model this session speaks to (a test reads what it was sent).
+    pub fn model(&self) -> &M {
+        &self.model
+    }
+
     pub fn provider_name(&self) -> &str {
         &self.provider
     }
@@ -570,6 +579,7 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
         match parsed {
             Ok(m) => {
                 let before = self.messages.len();
+                self.trace.edit(self.meter.totals.turn, "edit", &self.messages, &m);
                 self.messages = m;
                 self.edited_pending = true;
                 self.notice_kept(format!("transcript edited: {before} -> {} messages", self.messages.len()));
@@ -736,6 +746,7 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
             return fail(self, "the summary would not shrink the context".into());
         }
         std::fs::write(&archive, serde_json::to_vec_pretty(&self.messages)?)?;
+        self.trace.edit(self.meter.totals.turn, "compaction", &self.messages, &kept);
         self.messages = kept;
         // The kept reasoning now follows a different prefix: treat it as an edit, so a refusal strips it.
         self.edited_pending = true;
@@ -820,10 +831,22 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
                 StreamEvent::Text(t) => ev(Event::Text(t)),
                 StreamEvent::Thinking(t) => ev(Event::Thinking(t)),
             };
+            let traced = self.model.request_body(&req).map(|b| self.trace.request(&b, self.meter.totals.turn));
             let result = tokio::select! {
                 r = self.model.send(&req, &sink) => r,
-                _ = cancel.cancelled() => return Err(interrupted()),
+                _ = cancel.cancelled() => {
+                    if let Some(n) = traced {
+                        self.trace.response(n, false, &[], None, Some("interrupted"));
+                    }
+                    return Err(interrupted());
+                }
             };
+            if let Some(n) = traced {
+                match &result {
+                    Ok(r) => self.trace.response(n, true, &r.items, Some(&r.usage), None),
+                    Err(e) => self.trace.response(n, false, &[], None, Some(&e.to_string())),
+                }
+            }
             match result {
                 Ok(r) => return Ok(r),
                 Err(e) if e.retryable() && attempt + 1 < MAX_ATTEMPTS => {
@@ -1496,7 +1519,9 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
             let (_, changed, removed) = tokio::task::spawn_blocking(move || snaps.restore(&tree)).await??;
             restored = format!("; files: {changed} restored, {removed} removed");
         }
-        self.messages = r.cut(&self.messages);
+        let cut = r.cut(&self.messages);
+        self.trace.edit(self.meter.totals.turn, "rewind", &self.messages, &cut);
+        self.messages = cut;
         self.last_ctx = None;
         self.undo_steps = 0;
         self.redo.clear();

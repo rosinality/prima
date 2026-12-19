@@ -26,6 +26,13 @@ impl Anthropic {
 }
 
 /// The request body and beta headers for *req*.
+/// The body as sent: streamed.
+fn wire(req: &Request<'_>) -> (Value, Vec<&'static str>) {
+    let (mut body, betas) = body(req);
+    body["stream"] = Value::Bool(true);
+    (body, betas)
+}
+
 pub fn body(req: &Request<'_>) -> (Value, Vec<&'static str>) {
     let mut body = json!({
         "model": req.model,
@@ -65,9 +72,12 @@ impl Model for Anthropic {
         &AnthropicDialect
     }
 
+    fn request_body(&self, req: &Request<'_>) -> Option<Value> {
+        Some(wire(req).0)
+    }
+
     async fn send(&self, req: &Request<'_>, on_event: EventSink<'_>) -> Result<ModelResponse, ApiError> {
-        let (mut body, betas) = body(req);
-        body["stream"] = Value::Bool(true);
+        let (body, betas) = wire(req);
         let mut r = self
             .client
             .post(format!("{}/v1/messages", self.base))

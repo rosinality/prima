@@ -6,6 +6,7 @@ pub mod anthropic;
 pub mod api;
 pub mod bash;
 pub mod broker;
+pub mod calltrace;
 pub mod chat;
 pub mod classifier;
 pub mod compaction;

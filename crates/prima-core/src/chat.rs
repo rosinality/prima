@@ -85,10 +85,15 @@ impl Model for Chat {
         &ChatDialect
     }
 
-    async fn send(&self, req: &Request<'_>, on_event: EventSink<'_>) -> Result<ModelResponse, ApiError> {
+    fn request_body(&self, req: &Request<'_>) -> Option<Value> {
         let mut body = body(req, &self.base);
         body["stream"] = json!(true);
         body["stream_options"] = json!({"include_usage": true});
+        Some(body)
+    }
+
+    async fn send(&self, req: &Request<'_>, on_event: EventSink<'_>) -> Result<ModelResponse, ApiError> {
+        let body = self.request_body(req).unwrap();
         let resp = self
             .client
             .post(format!("{}/chat/completions", self.base))

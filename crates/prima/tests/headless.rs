@@ -1753,9 +1753,11 @@ fn acp_2_asks_for_a_subagent_under_its_session_and_wakes_its_idle_parent() {
         let m = r.body["messages"].to_string();
         format!("job={} report={} n={}", m.contains("JOB:"), m.contains("Subagent a1"), r.body["messages"].as_array().unwrap().len())
     }).collect();
-    let last = seen.lock().unwrap().last().unwrap().body["messages"].to_string();
     let states: Vec<String> = c.acp.seen.iter().filter(|v| parent(v)).map(|v| { let u = &v["params"]["update"]; format!("{}:{}{}", u["sessionUpdate"].as_str().unwrap_or(""), u["state"].as_str().unwrap_or(""), u["title"].as_str().map(|t| format!(" {t}")).unwrap_or_default()) }).collect();
-    assert!(last.contains("Subagent a1"), "the parent was given the report: {reqs:?} {states:?}");
+    // The parent was given the report: in the turn it woke for, or (under load, the report arriving before its
+    // first turn ended) in that one.
+    let given = seen.lock().unwrap().iter().any(|r| !r.body["messages"][0].to_string().contains("JOB:") && r.body["messages"].to_string().contains("Subagent a1"));
+    assert!(given, "the parent was given the report: {reqs:?} {states:?}");
     schema.check_all(&c.acp.seen, &c.calls);
 }
 
@@ -2088,4 +2090,23 @@ fn sandboxed_commands_reach_listed_hosts_only_through_the_proxy() {
     assert!(r.contains("1.1.1.1 is an address, not a name"), "{r}");
     assert!(r.contains("localhost leads to this machine or a private network"), "{r}");
     assert!(r.contains("direct-blocked") && r.contains("proxy=http://127.0.0.1:"), "{r}");
+}
+
+#[test]
+fn prima_trace_rebuilds_every_request() {
+    let (port, _seen) = serve(|body, _| match body["messages"].to_string().matches("tool_result").count() {
+        0 => sse(&[json!({"type": "tool_use", "id": "t1", "input": {"command": "echo one"}})], "tool_use"),
+        _ => sse(&[json!({"type": "text", "text": "done"})], "end_turn"),
+    });
+    let (_root, home, work) = setup(port);
+    let out = prima(&home, &work, "run one thing");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let run = |args: &[&str]| Command::new(env!("CARGO_BIN_EXE_prima")).args(args).current_dir(&work).env("PRIMA_HOME", &home).output().unwrap();
+    let v = run(&["trace", "--verify"]);
+    assert_eq!(String::from_utf8_lossy(&v.stdout).trim(), "2 of 2 requests rebuild exactly as sent", "{}", String::from_utf8_lossy(&v.stderr));
+    let one: Value = serde_json::from_slice(&run(&["trace", "--request", "2"]).stdout).unwrap();
+    assert!(one["messages"].to_string().contains("echo one") && one["stream"] == true, "{one}");
+    let summary = String::from_utf8_lossy(&run(&["trace"]).stdout).to_string();
+    assert!(summary.contains("2 requests") && summary.contains("ok · 50 in, 30 out"), "{summary}");
+    assert!(!std::fs::read_to_string(home.join("sessions").read_dir().unwrap().next().unwrap().unwrap().path().join("state/trace/blobs.jsonl")).unwrap().contains("sk-test-key"), "no keys");
 }

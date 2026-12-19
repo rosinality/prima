@@ -128,6 +128,18 @@ enum Command {
         #[command(subcommand)]
         action: Option<mcp_cli::McpCommand>,
     },
+    /// What each request to the model sent and got back: a session's (this folder's latest unless named) requests,
+    /// one exactly (`--request N`), or a check that every one rebuilds as sent (`--verify`).
+    Trace {
+        id: Option<String>,
+        #[arg(long)]
+        request: Option<u64>,
+        /// Write the request there instead of printing it.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        verify: bool,
+    },
     /// From a command prima runs: put a question to the person and print their answer (the command waits for it).
     Ask {
         /// The question.
@@ -171,6 +183,41 @@ fn main() -> Result<()> {
     }
     match cli.command {
         Some(Command::Login { provider }) => return login(&home, &provider),
+        Some(Command::Trace { id, request, output, verify }) => {
+            let session = match id {
+                Some(id) => Session::open(&home, &id)?,
+                None => Session::latest_for(&home, &std::env::current_dir()?)?.context("no session in this folder yet (name one: prima trace ID)")?,
+            };
+            let r = prima_core::calltrace::Reader::open(&prima_core::calltrace::dir(&session.state_dir()));
+            if r.requests.is_empty() {
+                bail!("{} has no call trace (sessions keep one from this version on)", session.id);
+            }
+            if let Some(n) = request {
+                let body = r.body(n).with_context(|| format!("no request {n}; this session has 1 to {}", r.requests.len()))?;
+                let text = serde_json::to_string_pretty(&body)? + "\n";
+                match output {
+                    Some(p) => {
+                        std::fs::write(&p, text)?;
+                        println!("request {n} written to {}{}", p.display(), if r.check(n) { "" } else { " (it does NOT match what was sent)" });
+                    }
+                    None => print!("{text}"),
+                }
+                return Ok(());
+            }
+            if verify {
+                let bad: Vec<String> = r.requests.iter().filter_map(|q| q["n"].as_u64()).filter(|n| !r.check(*n)).map(|n| n.to_string()).collect();
+                println!("{} of {} requests rebuild exactly as sent{}", r.requests.len() - bad.len(), r.requests.len(),
+                    if bad.is_empty() { String::new() } else { format!("; these do not: {}", bad.join(", ")) });
+                if !bad.is_empty() {
+                    std::process::exit(1);
+                }
+                return Ok(());
+            }
+            println!("{} · {} requests · {} context edits", session.id, r.requests.len(), r.edits.len());
+            println!("{}", r.summary());
+            println!("prima trace {} --request N prints one exactly as sent; --verify checks them all", session.id);
+            return Ok(());
+        }
         Some(Command::Ask { question }) => {
             let question = question.join(" ");
             let Some(answer) = prima_core::broker::request(&serde_json::json!({"op": "ask", "question": question})) else {
