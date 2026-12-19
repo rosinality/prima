@@ -58,6 +58,11 @@ target/release/prima config                # where things are, and the settings 
 | Ctrl-L, Ctrl-Z, Ctrl-D | redraw; suspend to the shell (`fg` returns); quit |
 | `?` on an empty input | these keys |
 
+Images you send, and those the model looks at, are drawn in the conversation when the terminal takes kitty
+graphics (kitty, Ghostty, WezTerm, artty): prima asks with kitty's own query at start-up and sends nothing unasked.
+Elsewhere an image shows as its name and size. Over ACP the model's images go as image content blocks, and `/export`
+embeds them in the page.
+
 `/settings` lists the settings worth changing from here (mode, effort, cost limit, notifications, theme, keys,
 mouse, compaction, subagents, the sandbox's localhost and hosts) with their values; Enter puts `/set KEY VALUE` in
 the input to change one. It is written into `~/.prima/config.toml` with the file's comments and layout kept, and

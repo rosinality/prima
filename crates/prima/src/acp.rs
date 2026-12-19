@@ -191,7 +191,7 @@ fn update_for(e: &Event, current: &Mutex<String>) -> Option<Value> {
         }),
         Event::Reported(id) => text("agent_thought_chunk", &format!("[prima] subagent {id} reported; its report goes with the next message\n")),
         Event::Meter(_) | Event::TurnEnd { .. } | Event::Subagents(_) => return None,
-        Event::Inserted(_) | Event::Usage { .. } | Event::Compaction { .. } | Event::Output { .. } | Event::Exited { .. } | Event::Child { .. } => return None,
+        Event::Inserted(_) | Event::Usage { .. } | Event::Compaction { .. } | Event::Output { .. } | Event::Exited { .. } | Event::Child { .. } | Event::Image { .. } => return None,
     })
 }
 

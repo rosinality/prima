@@ -217,6 +217,11 @@ pub fn event(out: &Out, session: &str, st: &V2, current: &Mutex<String>, e: &Eve
             json!({"sessionUpdate": "agent_thought_chunk", "messageId": format!("t{}", st.reply_id()), "content": text(t)})
         }
         Event::Notice(n) => json!({"sessionUpdate": "notice", "severity": "info", "title": n}),
+        Event::Image { media_type, data } => {
+            use base64::Engine;
+            json!({"sessionUpdate": "agent_message_chunk", "messageId": st.reply_id(), "content": {"type": "image", "mimeType": media_type,
+                   "data": base64::engine::general_purpose::STANDARD.encode(data), "_meta": {"name": "the image the model looked at"}}})
+        }
         Event::Retry { wait_s, reason } => {
             json!({"sessionUpdate": "notice", "severity": "warning", "title": format!("retrying in {wait_s:.0}s: {reason}")})
         }

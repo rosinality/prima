@@ -37,6 +37,8 @@ pub enum Event {
     Output { id: String, data: Vec<u8> },
     /// How a command that ran ended: its exit code, none when it was killed or cancelled.
     Exited { id: String, code: Option<i32> },
+    /// An image the model looked at (its edit put one in its context), for an interface to show.
+    Image { media_type: String, data: Vec<u8> },
     /// A subagent's own update (ACP version 1's shape), from its session *session*; also `_prima/task`, the
     /// message it was given.
     Child { session: String, update: Value },
@@ -109,6 +111,37 @@ impl crate::broker::Broker for CommandBroker {
             None => json!({"status": "refused", "reply": "subagents are not available here (the nesting limit is reached)"}),
         }
     }
+}
+
+/// Every image in a transcript, as (media type, base64), whatever the provider's format: Anthropic's
+/// `{"source": {"type": "base64", "media_type", "data"}}`, or a `data:` URL (OpenAI's `image_url`).
+fn images_in(items: &[Value]) -> Vec<(String, String)> {
+    fn walk(v: &Value, out: &mut Vec<(String, String)>) {
+        match v {
+            Value::Object(o) => {
+                if o.get("type").and_then(Value::as_str) == Some("base64")
+                    && let (Some(m), Some(d)) = (o.get("media_type").and_then(Value::as_str), o.get("data").and_then(Value::as_str))
+                {
+                    out.push((m.to_string(), d.to_string()));
+                }
+                for x in o.values() {
+                    walk(x, out);
+                }
+            }
+            Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
+            Value::String(s) => {
+                if let Some((m, d)) = s.strip_prefix("data:").and_then(|r| r.split_once(";base64,"))
+                    && m.starts_with("image/")
+                {
+                    out.push((m.to_string(), d.to_string()));
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    items.iter().for_each(|i| walk(i, &mut out));
+    out
 }
 
 /// What a client's server runs or reaches, for the ledger: the program, or the URL without credentials or query.
@@ -580,6 +613,14 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
             Ok(m) => {
                 let before = self.messages.len();
                 self.trace.edit(self.meter.totals.turn, "edit", &self.messages, &m);
+                // Images the edit put in (the model looking at one): the person sees them too.
+                let before_images = images_in(&self.messages);
+                for (media_type, b64) in images_in(&m).into_iter().filter(|i| !before_images.contains(i)) {
+                    use base64::Engine;
+                    if let Ok(data) = base64::engine::general_purpose::STANDARD.decode(b64) {
+                        self.emit(Event::Image { media_type, data });
+                    }
+                }
                 self.messages = m;
                 self.edited_pending = true;
                 self.notice_kept(format!("transcript edited: {before} -> {} messages", self.messages.len()));

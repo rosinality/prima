@@ -80,15 +80,19 @@ impl prima_core::gate::Approver for UiApprover {
 
 type Rgb = (u8, u8, u8);
 
+/// What the start-up probe found: the background colour, whether the terminal takes the status protocol (OSC
+/// 7501) and kitty graphics.
+type Probed = (Option<Rgb>, bool, bool);
+
 /// The terminal modes the interface sets; undone however it ends, and around an editor or a suspend.
 struct TermGuard(bool);
 
 impl TermGuard {
     /// Take the terminal; with *probe*, also read its background colour (first, while nothing else is reading).
-    fn enter(probe: bool, mouse: bool) -> Result<(ratatui::DefaultTerminal, Self, (Option<Rgb>, bool))> {
+    fn enter(probe: bool, mouse: bool) -> Result<(ratatui::DefaultTerminal, Self, Probed)> {
         use crossterm::event::{EnableBracketedPaste, EnableMouseCapture, KeyboardEnhancementFlags, PushKeyboardEnhancementFlags};
         let terminal = ratatui::init();
-        let bg = if probe { terminal_background() } else { (None, false) };
+        let bg = if probe { terminal_background() } else { (None, false, false) };
         let mut guard = TermGuard(false);
         // Terminals that speak the kitty keyboard protocol tell Shift+Enter from Enter; elsewhere Alt+Enter and
         // Ctrl-J still insert a newline. The mouse is captured for wheel scrolling; pastes come whole.
@@ -293,7 +297,12 @@ pub async fn run(base: Config, cfg: Config, spec: Spec, home: PathBuf, session: 
         }
     });
 
-    let (mut terminal, mut guard, (bg, status_protocol)) = TermGuard::enter(true, app.mouse)?;
+    let (mut terminal, mut guard, (bg, status_protocol, kitty)) = TermGuard::enter(true, app.mouse)?;
+    // Images in the conversation, where the terminal draws them.
+    if kitty {
+        app.graphics = Some(osc::cell_pixels().unwrap_or((8, 16)));
+    }
+    let mut images = osc::Images::default();
     // What the terminal is told about prima: its state, and how to bring this session back.
     let mut status = osc::Status::new(status_protocol);
     let mut resume = osc::Resume::from_env();
@@ -306,6 +315,15 @@ pub async fn run(base: Config, cfg: Config, spec: Spec, home: PathBuf, session: 
     let shell_cancel: Arc<Mutex<Option<CancellationToken>>> = Arc::default();
     loop {
         terminal.draw(|f| view::draw(f, &mut app))?;
+        if app.graphics.is_some() {
+            let all: Vec<&Item> = app.items.iter().chain(app.peek.iter().flat_map(|p| p.items.iter())).collect();
+            images.sync(&app.placements, |id| {
+                all.iter().find_map(|i| match i {
+                    Item::Image { id: i, png, .. } if *i == id => Some(png.clone()),
+                    _ => None,
+                })
+            });
+        }
         let mut away: Option<Away> = None;
         tokio::select! {
             Some(Ok(mut ev)) = keys.next() => {
@@ -736,6 +754,7 @@ pub async fn run(base: Config, cfg: Config, spec: Spec, home: PathBuf, session: 
     }
     cancel.lock().unwrap().cancel();
     // Ended as asked: the pane should not bring prima back.
+    images.clear();
     status.set("idle", None, "");
     resume.clear();
     drop(terminal);
@@ -1076,6 +1095,15 @@ fn export_html(app: &App) -> String {
                 esc(result.as_deref().unwrap_or(""))
             )),
             Item::Diff(d) | Item::Changes { patch: d, .. } => body.push_str(&format!("<pre class=\"diff\">{}</pre>\n", esc(d))),
+            Item::Image { label, png, .. } => {
+                use base64::Engine;
+                body.push_str(&format!(
+                    "<figure><img alt=\"{}\" style=\"max-width:100%\" src=\"data:image/png;base64,{}\"><figcaption>{}</figcaption></figure>\n",
+                    esc(label),
+                    base64::engine::general_purpose::STANDARD.encode(png.as_slice()),
+                    esc(label)
+                ));
+            }
             Item::Notice(_) | Item::Error(_) | Item::Thinking(_) => {}
         }
     }
@@ -1088,13 +1116,14 @@ fn export_html(app: &App) -> String {
 
 /// The terminal's background colour, asked with OSC 11. A device-attributes query goes after it: every terminal
 /// answers that one, so its reply ends the wait at once on terminals that ignore OSC 11.
-fn terminal_background() -> (Option<(u8, u8, u8)>, bool) {
+fn terminal_background() -> Probed {
     use std::io::Write;
     use std::time::Instant;
     let mut out = std::io::stdout();
     // The Program Status query too: a terminal that takes the protocol answers it, before the device attributes.
-    if out.write_all(osc::QUERY_7501).and_then(|_| out.write_all(b"\x1b]11;?\x1b\\\x1b[c")).and_then(|_| out.flush()).is_err() {
-        return (None, false);
+    // And kitty's graphics query: answered before the device attributes by a terminal that draws images.
+    if out.write_all(osc::QUERY_7501).and_then(|_| out.write_all(osc::QUERY_KITTY)).and_then(|_| out.write_all(b"\x1b]11;?\x1b\\\x1b[c")).and_then(|_| out.flush()).is_err() {
+        return (None, false, false);
     }
     let mut deadline = Instant::now() + Duration::from_millis(1000);
     let mut buf = Vec::new();
@@ -1120,12 +1149,13 @@ fn terminal_background() -> (Option<(u8, u8, u8)>, bool) {
             deadline = deadline.min(Instant::now() + Duration::from_millis(200));
         }
     }
-    (parse_osc11(&String::from_utf8_lossy(&buf)), osc::answered_7501(&buf))
+    (parse_osc11(&String::from_utf8_lossy(&buf)), osc::answered_7501(&buf), osc::answered_kitty(&buf))
 }
 
 fn is_reply_start(k: &crossterm::event::KeyEvent) -> bool {
     use crossterm::event::{KeyCode, KeyModifiers};
-    k.kind == KeyEventKind::Press && k.code == KeyCode::Char(']') && k.modifiers == KeyModifiers::ALT
+    // `ESC ]` (OSC) or `ESC _` (APC: a kitty graphics answer).
+    k.kind == KeyEventKind::Press && matches!(k.code, KeyCode::Char(']') | KeyCode::Char('_')) && k.modifiers == KeyModifiers::ALT
 }
 
 /// ESC '\' (Alt+'\') or BEL (Ctrl-G).
@@ -1145,7 +1175,7 @@ fn reply_char(k: &crossterm::event::KeyEvent) -> Option<char> {
 /// What follows `ESC ]` in a terminal's reply: a number, ';', then its value (`11;rgb:2121/2525/2b2b`).
 fn looks_like_reply(text: &str) -> bool {
     let digits = text.chars().take_while(char::is_ascii_digit).count();
-    digits > 0 && text[digits..].starts_with(';')
+    (digits > 0 && text[digits..].starts_with(';')) || (text.starts_with('G') && text.contains(';'))
 }
 
 /// An OSC 11 reply in *buf*, ended (BEL or ESC '\').
@@ -1320,6 +1350,9 @@ mod tests {
         assert!(looks_like_reply("11;rgb:2121/2525/2b2b"));
         assert!(!looks_like_reply("hello") && !looks_like_reply("11") && !looks_like_reply(";x"));
         assert!(is_reply_start(&KeyEvent::new(KeyCode::Char(']'), KeyModifiers::ALT)));
+        // A kitty graphics answer (`ESC _ G i=31 ; OK ESC \`) arriving late is a reply too.
+        assert!(is_reply_start(&KeyEvent::new(KeyCode::Char('_'), KeyModifiers::ALT)) && looks_like_reply("Gi=31;OK"));
+        assert!(!looks_like_reply("Good"), "a word typed after Alt-_ is not");
         assert!(!is_reply_start(&KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE)));
         assert!(is_reply_end(&KeyEvent::new(KeyCode::Char('\\'), KeyModifiers::ALT)));
         assert!(is_reply_end(&KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL)));

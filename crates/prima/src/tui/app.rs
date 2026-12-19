@@ -20,6 +20,9 @@ pub enum Item {
     Diff(String),
     /// What a turn changed in the files: each as (add|delete|modify|move, path), and the patch (shown on a click).
     Changes { files: Vec<(String, String)>, patch: String },
+    /// An image (one you sent, or one the model looked at): drawn in the terminal when it takes kitty graphics,
+    /// else named. `id` is its number for the terminal; `png` what is sent; the size in cells.
+    Image { id: u32, label: String, png: std::sync::Arc<Vec<u8>>, cols: u16, rows: u16, pixels: (u32, u32) },
 }
 
 /// A subagent's conversation on view: its id, its session (none until its process opened one) and what it shows.
@@ -352,6 +355,13 @@ pub struct App {
     pub peek: Option<Peek>,
     /// The model's question waiting for the person's answer.
     pub question: Option<Question>,
+    /// The terminal draws kitty graphics, with cells this many pixels wide and high.
+    pub graphics: Option<(u16, u16)>,
+    next_image: u32,
+    /// Where the conversation's images begin, as rendered: (line, item index).
+    pub image_anchors: std::cell::RefCell<Vec<(usize, usize)>>,
+    /// The images fully in view, as last drawn: (id, x, y, cols, rows).
+    pub placements: Vec<(u32, u16, u16, u16, u16)>,
     /// Output of the commands running now, by tool call id.
     pub live: std::collections::HashMap<String, LiveOut>,
     /// What the context holds, and the model's window when known.
@@ -431,6 +441,10 @@ impl App {
             usage: None,
             peek: None,
             question: None,
+            graphics: None,
+            next_image: 0,
+            image_anchors: Default::default(),
+            placements: Vec::new(),
             body_top: 0,
             row_owner: Vec::new(),
             user_bg: ratatui::style::Color::Indexed(236),
@@ -506,6 +520,11 @@ impl App {
             Event::Subagents(list) => self.subagents = list,
             Event::Reported(id) => self.items.push(Item::Notice(format!("subagent {id} reported"))),
             Event::Output { id, data } => self.live.entry(id).or_default().push(&data),
+            Event::Image { media_type, data } => {
+                if let Some(item) = self.image_item("the model looked at this image", &media_type, &data) {
+                    self.items.push(item);
+                }
+            }
             Event::Usage { used, size, .. } => self.usage = Some((used, size)),
             // The meter line and notices already say these.
             Event::Inserted(_) | Event::Compaction { .. } | Event::Exited { .. } | Event::Child { .. } => {}
@@ -1163,6 +1182,30 @@ impl App {
     }
 
     /// An image for the next message, shown in the input as a token.
+    /// An image as an item: decoded, sized to at most 60 columns and 18 rows, sent as PNG. None when it cannot be
+    /// decoded.
+    pub fn image_item(&mut self, label: &str, media_type: &str, data: &[u8]) -> Option<Item> {
+        let img = image::load_from_memory(data).ok()?;
+        let (w, h) = (img.width().max(1), img.height().max(1));
+        let (cw, ch) = self.graphics.unwrap_or((8, 16));
+        let (cw, ch) = (cw.max(1) as f64, ch.max(1) as f64);
+        let mut cols = ((w as f64 / cw).ceil() as u16).clamp(1, 60);
+        let mut rows = ((h as f64 * (cols as f64 * cw / w as f64) / ch).ceil() as u16).max(1);
+        if rows > 18 {
+            rows = 18;
+            cols = ((w as f64 * (rows as f64 * ch / h as f64) / cw).ceil() as u16).clamp(1, 60);
+        }
+        let png = if media_type == "image/png" {
+            data.to_vec()
+        } else {
+            let mut out = std::io::Cursor::new(Vec::new());
+            img.write_to(&mut out, image::ImageFormat::Png).ok()?;
+            out.into_inner()
+        };
+        self.next_image += 1;
+        Some(Item::Image { id: 1000 + self.next_image, label: label.to_string(), png: std::sync::Arc::new(png), cols, rows, pixels: (w, h) })
+    }
+
     pub fn attach_image(&mut self, name: &str, media_type: &str, data: Vec<u8>) {
         if data.len() > 5 << 20 {
             self.items.push(Item::Error(format!("{name} is over 5 MB; models take images up to about that size")));
@@ -1270,6 +1313,20 @@ impl App {
         self.busy = true;
         self.turn_started = Some(Instant::now());
         self.items.push(Item::User(text.clone()));
+        // The images that go with it, shown under it.
+        let images: Vec<(String, Vec<u8>)> = self
+            .shared
+            .iter()
+            .filter_map(|a| match a {
+                prima_core::agent::Attachment::Image { media_type, data } => Some((media_type.clone(), data.clone())),
+                _ => None,
+            })
+            .collect();
+        for (n, (media_type, data)) in images.into_iter().enumerate() {
+            if let Some(item) = self.image_item(&format!("image #{}", n + 1), &media_type, &data) {
+                self.items.push(item);
+            }
+        }
         Action::Submit(text)
     }
 }

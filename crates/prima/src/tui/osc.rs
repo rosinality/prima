@@ -16,6 +16,81 @@ use base64::engine::general_purpose::STANDARD as B64;
 /// The query, sent with the start-up probe.
 pub const QUERY_7501: &[u8] = b"\x1b]7501;?\x1b\\";
 
+/// kitty's own probe for its graphics protocol: a terminal that draws it answers `ESC _ G i=31 ; OK ESC \`.
+pub const QUERY_KITTY: &[u8] = b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\";
+
+/// Whether the replies to the start-up probe say the terminal draws kitty graphics.
+pub fn answered_kitty(replies: &[u8]) -> bool {
+    replies.windows(10).any(|w| w == b"_Gi=31;OK\x1b")
+}
+
+/// A cell's size in pixels, as the terminal says it in the window size (no query on the wire); none when it
+/// does not say.
+pub fn cell_pixels() -> Option<(u16, u16)> {
+    // SAFETY: TIOCGWINSZ fills a winsize we own.
+    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+    if unsafe { libc::ioctl(1, libc::TIOCGWINSZ, &mut ws) } != 0 || ws.ws_col == 0 || ws.ws_row == 0 || ws.ws_xpixel == 0 {
+        return None;
+    }
+    Some((ws.ws_xpixel / ws.ws_col, ws.ws_ypixel / ws.ws_row))
+}
+
+/// Images drawn with kitty graphics: each sent once, and placed again only when what is in view changes.
+#[derive(Default)]
+pub struct Images {
+    sent: std::collections::HashSet<u32>,
+    placed: Vec<(u32, u16, u16, u16, u16)>,
+}
+
+impl Images {
+    /// Bring the terminal's images in line with *placements* ((id, x, y, cols, rows)); *png* finds an image's
+    /// bytes by id.
+    pub fn sync(&mut self, placements: &[(u32, u16, u16, u16, u16)], png: impl Fn(u32) -> Option<std::sync::Arc<Vec<u8>>>) {
+        if let Some(out) = self.plan(placements, png) {
+            write(&out);
+        }
+    }
+
+    /// What to send for *placements*: nothing when they are as last time.
+    pub fn plan(&mut self, placements: &[(u32, u16, u16, u16, u16)], png: impl Fn(u32) -> Option<std::sync::Arc<Vec<u8>>>) -> Option<String> {
+        if placements == self.placed.as_slice() {
+            return None;
+        }
+        let mut out = String::new();
+        for &(id, ..) in placements {
+            if self.sent.contains(&id) {
+                continue;
+            }
+            let Some(bytes) = png(id) else { continue };
+            let b64 = B64.encode(bytes.as_slice());
+            let chunks: Vec<&str> = b64.as_bytes().chunks(4096).map(|c| std::str::from_utf8(c).unwrap_or_default()).collect();
+            for (k, c) in chunks.iter().enumerate() {
+                let more = u8::from(k + 1 < chunks.len());
+                if k == 0 {
+                    out.push_str(&format!("\x1b_Ga=t,f=100,i={id},q=2,m={more};{c}\x1b\\"));
+                } else {
+                    out.push_str(&format!("\x1b_Gm={more};{c}\x1b\\"));
+                }
+            }
+            self.sent.insert(id);
+        }
+        // Every placement goes, then those in view come back where they are now; the cursor is kept.
+        out.push_str("\x1b_Ga=d,d=a,q=2\x1b\\");
+        for &(id, x, y, cols, rows) in placements {
+            out.push_str(&format!("\x1b7\x1b[{};{}H\x1b_Ga=p,i={id},p=1,c={cols},r={rows},C=1,q=2\x1b\\\x1b8", y + 1, x + 1));
+        }
+        self.placed = placements.to_vec();
+        Some(out)
+    }
+
+    /// Leaving: the images go from the screen and from the terminal's memory.
+    pub fn clear(&mut self) {
+        if !self.sent.is_empty() {
+            write("\x1b_Ga=d,d=A,q=2\x1b\\");
+        }
+    }
+}
+
 /// Whether the terminal's replies to the start-up probe include its answer to the 7501 query.
 pub fn answered_7501(replies: &[u8]) -> bool {
     replies.windows(6).any(|w| w == b"]7501;")
@@ -163,6 +238,24 @@ mod tests {
         let s = status_sequence("done", None, &whole);
         let msg = String::from_utf8(B64.decode(s.split(":msg=").nth(1).unwrap().trim_end_matches("\x1b\\")).unwrap()).unwrap();
         assert_eq!(msg, whole.trim(), "2000 bytes fit whole");
+    }
+
+    #[test]
+    fn images_are_sent_once_and_placed_again_only_on_a_change() {
+        assert!(answered_kitty(b"\x1b_Gi=31;OK\x1b\\\x1b[?62;4;22c"));
+        assert!(!answered_kitty(b"\x1b[?62;22c"));
+        let mut im = Images::default();
+        let png = std::sync::Arc::new(vec![7u8; 5000]);
+        let p = std::sync::Arc::clone(&png);
+        let a = im.plan(&[(1001, 4, 3, 20, 5)], |_| Some(p.clone())).unwrap();
+        assert!(a.contains("\x1b_Ga=t,f=100,i=1001,q=2,m=1;") && a.contains("\x1b_Gm=0;"), "sent in chunks");
+        assert!(a.contains("\x1b7\x1b[4;5H\x1b_Ga=p,i=1001,p=1,c=20,r=5,C=1,q=2\x1b\\\x1b8"), "{a}");
+        assert!(im.plan(&[(1001, 4, 3, 20, 5)], |_| Some(png.clone())).is_none(), "nothing changed");
+        let b = im.plan(&[(1001, 4, 9, 20, 5)], |_| Some(png.clone())).unwrap();
+        assert!(!b.contains("a=t,"), "not sent again: {b}");
+        assert!(b.starts_with("\x1b_Ga=d,d=a,q=2\x1b\\") && b.contains("[10;5H"));
+        let c = im.plan(&[], |_| None).unwrap();
+        assert_eq!(c, "\x1b_Ga=d,d=a,q=2\x1b\\", "scrolled out: taken off");
     }
 
     #[test]

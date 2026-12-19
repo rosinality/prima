@@ -1016,3 +1016,20 @@ async fn observer_hooks_are_told_and_a_broken_one_changes_nothing() {
         assert!(got.contains(ev), "{ev} in {got}");
     }
 }
+
+#[tokio::test]
+async fn an_image_the_model_puts_in_its_context_is_shown() {
+    let e = env();
+    let (mut a, events) = agent(&e, Config::default(), vec![fake::text("one"), fake::text("two")], AllowAll);
+    a.submit("first", &CancellationToken::new()).await.unwrap();
+    // The model adds an image to its transcript, as the prompt tells it to view one.
+    let mut m: Value = serde_json::from_slice(&std::fs::read(a.session.transcript_path()).unwrap()).unwrap();
+    m["messages"].as_array_mut().unwrap().push(json!({"role": "user", "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "aGVsbG8="}}]}));
+    std::fs::write(a.session.transcript_path(), serde_json::to_vec(&m).unwrap()).unwrap();
+    a.submit("second", &CancellationToken::new()).await.unwrap();
+    let seen: Vec<(String, Vec<u8>)> = events.lock().unwrap().iter().filter_map(|e| match e {
+        Event::Image { media_type, data } => Some((media_type.clone(), data.clone())),
+        _ => None,
+    }).collect();
+    assert_eq!(seen, [("image/png".to_string(), b"hello".to_vec())]);
+}

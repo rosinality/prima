@@ -61,6 +61,7 @@ pub fn conversation(app: &App, width: usize) -> (Vec<Line<'static>>, Vec<Option<
 pub const PEEK_KEYS: usize = 1 << 40;
 
 fn conversation_of(app: &App, items: &[Item], base: usize, width: usize) -> (Vec<Line<'static>>, Vec<Option<usize>>, Vec<usize>) {
+    app.image_anchors.borrow_mut().clear();
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut owners: Vec<Option<usize>> = Vec::new();
     let mut starts: Vec<usize> = Vec::new();
@@ -160,6 +161,18 @@ fn conversation_of(app: &App, items: &[Item], base: usize, width: usize) -> (Vec
             }
             Item::Notice(n) => push(&mut lines, n, width, "  · ", dim),
             Item::Error(e) => push(&mut lines, e, width, "  ! ", Style::default().fg(Color::Red)),
+            Item::Image { label, cols, rows, pixels, .. } => {
+                if app.graphics.is_some() && (*cols as usize) + 4 <= width {
+                    // Room for it: blank rows the terminal draws the image over, then its name.
+                    app.image_anchors.borrow_mut().push((lines.len(), index));
+                    for _ in 0..*rows {
+                        lines.push(Line::default());
+                    }
+                    lines.push(Line::styled(format!("    {label}"), dim));
+                } else {
+                    lines.push(Line::styled(format!("  ▣ {label} ({}×{})", pixels.0, pixels.1), dim));
+                }
+            }
             Item::Changes { files, patch } => {
                 let names: Vec<String> = files.iter().take(4).map(|(op, p)| match op.as_str() {
                     "add" => format!("+{p}"),
@@ -332,6 +345,24 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     app.scroll = app.scroll.min(lines.len().saturating_sub(height));
     let start = lines.len().saturating_sub(height + app.scroll);
     app.body_top = body.y;
+    // The images wholly in view, where the terminal is to draw them (one cut by the edge is left as its name).
+    let items: &[Item] = match &app.peek {
+        Some(p) => &p.items,
+        None => &app.items,
+    };
+    let base = if app.peek.is_some() { PEEK_KEYS } else { 0 };
+    let placements: Vec<(u32, u16, u16, u16, u16)> = app
+        .image_anchors
+        .borrow()
+        .iter()
+        .filter_map(|&(line, index)| match items.get(index - base) {
+            Some(Item::Image { id, cols, rows, .. }) if line >= start && line + *rows as usize <= start + height => {
+                Some((*id, body.x + 4, body.y + (line - start) as u16, *cols, *rows))
+            }
+            _ => None,
+        })
+        .collect();
+    app.placements = placements;
     app.row_owner = owners.into_iter().skip(start).take(height).collect();
     let visible: Vec<Line> = lines.into_iter().skip(start).take(height).collect();
     f.render_widget(Paragraph::new(visible), body);
@@ -751,6 +782,29 @@ mod tests {
         let screen: String = (0..16).map(|y| (0..100).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>() + "\n").collect();
         assert!(screen.contains("subagent a1: its own conversation") && screen.contains("the child's reply"), "{screen}");
         assert!(!screen.contains("parent's own message"));
+    }
+
+    #[test]
+    fn an_image_is_given_rows_and_a_place_or_named() {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(200, 100).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let mut app = App::new("m", Mode::Auto, "s");
+        app.graphics = Some((10, 20));
+        let item = app.image_item("image #1", "image/png", png.get_ref()).unwrap();
+        assert!(matches!(&item, Item::Image { cols: 20, rows: 5, pixels: (200, 100), .. }), "{item:?}");
+        app.items.push(Item::User("look".into()));
+        app.items.push(item);
+        let mut t = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        t.draw(|f| draw(f, &mut app)).unwrap();
+        assert_eq!(app.placements.len(), 1, "in view: placed");
+        let (_, x, _, cols, rows) = app.placements[0];
+        assert_eq!((x, cols, rows), (4, 20, 5));
+        // Without kitty graphics: its name and size.
+        app.graphics = None;
+        t.draw(|f| draw(f, &mut app)).unwrap();
+        let buf = t.backend().buffer().clone();
+        let screen: String = (0..20).map(|y| (0..100).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>() + "\n").collect();
+        assert!(screen.contains("▣ image #1 (200×100)") && app.placements.is_empty(), "{screen}");
     }
 
     #[test]
