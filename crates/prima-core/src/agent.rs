@@ -147,6 +147,8 @@ pub struct Agent<M: Model, R: Reviewer> {
     message_meta: Option<(String, Option<String>)>,
     /// The command running now, and what cancels it alone.
     running_call: RunningCall,
+    /// Where the next report of changed files starts: the snapshot the last one ended at, within this message.
+    changes_from: Option<String>,
     /// MCP servers kept running for this session (persistent ones, and an ACP client's).
     mcp: Arc<crate::mcp_pool::Pool>,
     /// The id of the reply the model is writing: set before each request, read by an editor as the text streams.
@@ -244,6 +246,7 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
             journal,
             message_meta: None,
             running_call: Default::default(),
+            changes_from: None,
             mcp,
             reply_id: Default::default(),
             saved_sha: String::new(),
@@ -780,8 +783,14 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
     pub async fn message_changes(&mut self) -> Option<(Vec<crate::snapshot::Change>, String)> {
         self.finish_snapshot().await;
         let snaps = self.snapshots.clone().ok()?;
-        let from = crate::snapshot::records(&self.session.state_dir()).into_iter().rev().find(|r| !r.tree.is_empty())?.tree;
-        tokio::task::spawn_blocking(move || snaps.changes(&from)).await.ok()?.ok().filter(|(c, _)| !c.is_empty())
+        let from = match self.changes_from.clone() {
+            Some(t) => t,
+            None => crate::snapshot::records(&self.session.state_dir()).into_iter().rev().find(|r| !r.tree.is_empty())?.tree,
+        };
+        let (changes, patch, now) = tokio::task::spawn_blocking(move || snaps.changes(&from)).await.ok()?.ok()?;
+        // The next report, in this message, starts here: what was told is not told again.
+        self.changes_from = Some(now);
+        (!changes.is_empty()).then_some((changes, patch))
     }
 
     /// The journal, for an interface that replays the conversation with its ids.
@@ -904,6 +913,7 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
         self.push_attached(attached);
         self.push_user_text(text);
         let journal_at = self.journal.len();
+        self.changes_from = None;
         let (id, key) = self.message_meta.take().unwrap_or_else(|| (crate::journal::new_id("u"), None));
         self.record(crate::journal::Entry::User { text: typed.to_string(), id: Some(id.clone()), key, parent: !person });
         self.emit(Event::Inserted(vec![(id, typed.to_string())]));

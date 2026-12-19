@@ -18,6 +18,104 @@ pub enum Item {
     Error(String),
     /// A patch, coloured by line.
     Diff(String),
+    /// What a turn changed in the files: each as (add|delete|modify|move, path), and the patch (shown on a click).
+    Changes { files: Vec<(String, String)>, patch: String },
+}
+
+/// The end of a running command's output, as it is written: whole lines kept (the last few), the line being
+/// written, and bytes of a character not yet complete. A carriage return starts the line again (progress bars).
+#[derive(Debug, Default, Clone)]
+pub struct LiveOut {
+    pub lines: std::collections::VecDeque<String>,
+    pub current: String,
+    pending: Vec<u8>,
+    cr: bool,
+}
+
+impl LiveOut {
+    pub const KEEP: usize = 4;
+
+    pub fn push(&mut self, data: &[u8]) {
+        self.pending.extend_from_slice(data);
+        // Decode what is whole; a character cut by the chunk's end waits for the rest.
+        let valid = match std::str::from_utf8(&self.pending) {
+            Ok(s) => s.len(),
+            Err(e) if e.error_len().is_none() => e.valid_up_to(),
+            Err(e) => e.valid_up_to() + e.error_len().unwrap_or(1),
+        };
+        let bytes: Vec<u8> = self.pending.drain(..valid).collect();
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        for c in strip_escapes(&text).chars() {
+            match c {
+                '\n' => {
+                    self.cr = false;
+                    self.lines.push_back(std::mem::take(&mut self.current));
+                    while self.lines.len() > Self::KEEP {
+                        self.lines.pop_front();
+                    }
+                }
+                '\r' => self.cr = true,
+                c => {
+                    if self.cr {
+                        self.current.clear();
+                        self.cr = false;
+                    }
+                    if !c.is_control() || c == '\t' {
+                        self.current.push(if c == '\t' { ' ' } else { c });
+                    }
+                }
+            }
+        }
+    }
+
+    /// The last few lines to show, the one being written last.
+    pub fn tail(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.lines.iter().cloned().collect();
+        if !self.current.is_empty() {
+            out.push(self.current.clone());
+        }
+        let skip = out.len().saturating_sub(Self::KEEP);
+        out.split_off(skip)
+    }
+}
+
+/// Text without terminal escape sequences (colours, cursor moves).
+pub fn strip_escapes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c != '\x1b' {
+            out.push(c);
+            continue;
+        }
+        match it.peek() {
+            // CSI: parameters, then a final byte in @..~.
+            Some('[') => {
+                it.next();
+                for d in it.by_ref() {
+                    if ('@'..='~').contains(&d) {
+                        break;
+                    }
+                }
+            }
+            // OSC: up to BEL or ESC \.
+            Some(']') => {
+                it.next();
+                while let Some(d) = it.next() {
+                    if d == '\x07' || (d == '\x1b' && it.peek() == Some(&'\\')) {
+                        if d == '\x1b' {
+                            it.next();
+                        }
+                        break;
+                    }
+                }
+            }
+            _ => {
+                it.next();
+            }
+        }
+    }
+    out
 }
 
 /// Work for the agent's side, asked for by a command.
@@ -179,6 +277,8 @@ pub enum Action {
     None,
     Submit(String),
     Interrupt,
+    /// Ctrl-X: stop the command that is running; the turn goes on.
+    CancelCommand,
     SetMode(Mode),
     Op(Op),
     /// Run a command in the person's own shell; share its output with the next message.
@@ -223,6 +323,10 @@ pub struct App {
     pub extra: Vec<(String, String)>,
     /// Tool calls whose output is shown; the rest show a one-line summary.
     pub expanded: std::collections::HashSet<usize>,
+    /// Output of the commands running now, by tool call id.
+    pub live: std::collections::HashMap<String, LiveOut>,
+    /// What the context holds, and the model's window when known.
+    pub usage: Option<(u64, Option<u64>)>,
     /// Where the conversation was drawn and which tool call each of its rows belongs to, for mouse clicks.
     pub body_top: u16,
     pub row_owner: Vec<Option<usize>>,
@@ -294,6 +398,8 @@ impl App {
             extra: Vec::new(),
             rendered: Default::default(),
             expanded: Default::default(),
+            live: Default::default(),
+            usage: None,
             body_top: 0,
             row_owner: Vec::new(),
             user_bg: ratatui::style::Color::Indexed(236),
@@ -356,6 +462,7 @@ impl App {
                 }
             }
             Event::ToolEnd { id, result: res, ok: k } => {
+                self.live.remove(&id);
                 if let Some(Item::Tool { result, ok, .. }) = self.tool_mut(&id) {
                     *result = Some(res);
                     *ok = k;
@@ -367,8 +474,10 @@ impl App {
             Event::Delivered(texts) => self.items.extend(texts.into_iter().map(Item::User)),
             Event::Subagents(list) => self.subagents = list,
             Event::Reported(id) => self.items.push(Item::Notice(format!("subagent {id} reported"))),
+            Event::Output { id, data } => self.live.entry(id).or_default().push(&data),
+            Event::Usage { used, size, .. } => self.usage = Some((used, size)),
             // The meter line and notices already say these.
-            Event::Inserted(_) | Event::Usage { .. } | Event::Compaction { .. } | Event::Output { .. } | Event::Exited { .. } | Event::Child { .. } => {}
+            Event::Inserted(_) | Event::Compaction { .. } | Event::Exited { .. } | Event::Child { .. } => {}
             Event::TurnEnd { status, reply } => {
                 self.busy = false;
                 match status {
@@ -780,6 +889,7 @@ impl App {
                 Action::Quit
             }
             KeyCode::Char('d') if ctrl && !self.busy && self.input.is_empty() => Action::Quit,
+            KeyCode::Char('x') if ctrl && self.busy && self.command_running() => Action::CancelCommand,
             KeyCode::Esc if self.busy || self.shell_running => Action::Interrupt,
             KeyCode::Esc => {
                 // Twice in a row clears what is being written (↑ brings it back), or on an empty input offers to
@@ -916,6 +1026,11 @@ impl App {
         if !self.expanded.remove(i) {
             self.expanded.insert(*i);
         }
+    }
+
+    /// Whether one of the model's commands is running now.
+    pub fn command_running(&self) -> bool {
+        self.items.iter().rev().take(20).any(|i| matches!(i, Item::Tool { id, ran: Some(true), result: None, .. } if !id.starts_with("shell-")))
     }
 
     /// Show every command's output, or hide them all if all are shown.
@@ -1364,6 +1479,33 @@ mod tests {
         assert!(!a.busy);
         assert_eq!(a.items[1], Item::Assistant("Hello".into()));
         assert!(matches!(&a.items[2], Item::Tool { ran: Some(true), ok: true, .. }));
+    }
+
+    #[test]
+    fn live_output_keeps_whole_characters_and_overwrites_progress() {
+        let mut l = LiveOut::default();
+        let han = "가".as_bytes();
+        l.push(b"one\n");
+        l.push(&han[..2]);
+        assert_eq!(l.current, "", "half a character waits");
+        l.push(&han[2..]);
+        l.push(b"\n\x1b[32mgreen\x1b[0m\r\n");
+        l.push(b"10%\r20%\r30%");
+        assert_eq!(l.tail(), ["one", "가", "green", "30%"]);
+        l.push(b"\na\nb\nc\nd\n");
+        assert_eq!(l.tail(), ["a", "b", "c", "d"], "the last few lines only");
+        assert_eq!(strip_escapes("\x1b]0;title\x07x\x1b[1;31my"), "xy");
+    }
+
+    #[test]
+    fn ctrl_x_stops_a_running_command_only() {
+        let mut a = App::new("m", Mode::Auto, "s");
+        a.busy = true;
+        assert_eq!(a.key(ctrl('x')), Action::None, "no command running");
+        a.items.push(Item::Tool { id: "c1".into(), command: "sleep 9".into(), escalate: false, how: None, ran: Some(true), result: None, ok: false });
+        assert_eq!(a.key(ctrl('x')), Action::CancelCommand);
+        a.apply(Event::ToolEnd { id: "c1".into(), result: "[interrupted by the person]".into(), ok: false });
+        assert_eq!(a.key(ctrl('x')), Action::None);
     }
 
     #[test]

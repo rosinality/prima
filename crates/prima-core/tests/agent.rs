@@ -953,3 +953,18 @@ async fn a_session_resumed_in_another_folder_tells_the_model() {
     .unwrap();
     b.submit("second", &CancellationToken::new()).await.unwrap();
 }
+
+#[tokio::test]
+async fn changes_are_told_once_per_message() {
+    if !prima_core::sandbox::available() {
+        return eprintln!("no sandbox on this system; skipped");
+    }
+    let e = env();
+    let steps = vec![fake::bash("t1", json!({"command": "echo one > one.txt"})), fake::text("made it")];
+    let (mut a, _) = agent(&e, Config::default(), steps, AllowAll);
+    a.submit("make a file", &CancellationToken::new()).await.unwrap();
+    let (files, patch) = a.message_changes().await.expect("one change");
+    assert_eq!(files.len(), 1);
+    assert!(files[0].1.ends_with("/one.txt") && patch.contains("+one"), "{files:?} {patch}");
+    assert!(a.message_changes().await.is_none(), "nothing new since it was told");
+}

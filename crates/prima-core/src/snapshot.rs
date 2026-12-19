@@ -172,7 +172,8 @@ impl Snapshots {
 
     /// What changed from *from* to the working directory now: each file as (add|delete|modify|move, absolute
     /// path, absolute old path for a move), and the patch, with absolute paths and no `a/` `b/` prefixes.
-    pub fn changes(&self, from: &str) -> Result<(Vec<Change>, String)> {
+    /// Also returns the snapshot of now, for the next comparison to start from.
+    pub fn changes(&self, from: &str) -> Result<(Vec<Change>, String, String)> {
         let now = self.take()?;
         let root = self.workdir.display().to_string();
         let abs = |p: &str| format!("{root}/{p}");
@@ -195,7 +196,7 @@ impl Snapshots {
         }
         let (src, dst) = (format!("--src-prefix={root}/"), format!("--dst-prefix={root}/"));
         let patch = self.git(&["diff", "--no-ext-diff", "--no-textconv", "--no-color", "-M", &src, &dst, from, &now])?;
-        Ok((out, patch))
+        Ok((out, patch, now))
     }
 
     /// Put the working directory back as it was at *tree*. Files the snapshot has are written back; files made

@@ -45,16 +45,21 @@ target/release/prima config                # where things are, and the settings 
 | Tab | complete a `/` command, or an `@` file |
 | Ctrl-G | write the message in `$VISUAL` or `$EDITOR` |
 | Esc, Ctrl-C | stop the turn (or a running `!` command); Ctrl-C when idle clears the input, then quits |
+| Ctrl-X | stop the command the model is running; the turn goes on, and the model is told |
 | Esc Esc | clear the input (↑ brings it back); on an empty input, rewind to before one of your messages |
 | Ctrl-F | find words in the conversation: Enter or `n` older, `N` newer, Esc closes |
 | Alt-↑, Alt-↓ (Ctrl-↑, Ctrl-↓) | go to your previous or next message in the conversation |
 | Alt-P | switch model |
 | Ctrl-V | paste an image from the clipboard (or drag an image file in) |
-| Ctrl-O, a click | show the commands' output in full, or fold it again |
+| Ctrl-O, a click | show the commands' output in full, or fold it again (a click also opens a turn's changes) |
 | wheel, PageUp/PageDown, Shift-↑/↓, End | scroll; End goes back to the bottom |
 | Ctrl-T | show or hide reasoning |
 | Ctrl-L, Ctrl-Z, Ctrl-D | redraw; suspend to the shell (`fg` returns); quit |
 | `?` on an empty input | these keys |
+
+While a command runs, its last few lines of output show under it as they are written. At the end of each turn the
+files it changed are listed in one line (a click shows the patch), and the status line has a gauge of how full the
+model's context is (yellow past 70%, red past 90%).
 
 prima captures the mouse for the wheel, so select text with Shift-drag (Option-drag in iTerm2). A paste of more
 than five lines shows as `[paste #1: N lines]` and is sent whole. A queued message is recorded as yours when the

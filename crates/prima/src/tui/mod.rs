@@ -135,6 +135,9 @@ pub async fn run(base: Config, cfg: Config, spec: Spec, home: PathBuf, session: 
 
     let cancel: Arc<Mutex<CancellationToken>> = Arc::new(Mutex::new(CancellationToken::new()));
     let agent_cancel = cancel.clone();
+    // The command running now and what stops it alone: read by the interface while the agent is busy in a turn.
+    let call: Arc<Mutex<prima_core::agent::RunningCall>> = Arc::new(Mutex::new(agent.running_call_handle()));
+    let agent_call = call.clone();
     let done_tx = ui_tx.clone();
     tokio::spawn(async move {
         while let Some(msg) = agent_rx.recv().await {
@@ -173,6 +176,7 @@ pub async fn run(base: Config, cfg: Config, spec: Spec, home: PathBuf, session: 
                     match switched {
                         Ok((a, note)) => {
                             agent = a;
+                            *agent_call.lock().unwrap() = agent.running_call_handle();
                             let _ = done_tx.send(ToUi::Switched {
                                 shown: agent.shown(),
                                 model: agent.model_name.clone(),
@@ -232,6 +236,7 @@ pub async fn run(base: Config, cfg: Config, spec: Spec, home: PathBuf, session: 
                     if let Err(e) = agent.wake(&token).await {
                         let _ = done_tx.send(ToUi::Agent(Event::TurnEnd { status: Status::Error, reply: format!("{e:#}") }));
                     }
+                    turn_changes(&mut agent, &show).await;
                 }
                 ToAgent::Op(app::Op::RewindList) => {
                     let _ = done_tx.send(ToUi::RewindPoints(agent.rewind_points()));
@@ -270,6 +275,7 @@ pub async fn run(base: Config, cfg: Config, spec: Spec, home: PathBuf, session: 
                     if let Err(e) = agent.submit_with(&text, &attached, &token).await {
                         let _ = done_tx.send(ToUi::Agent(Event::TurnEnd { status: Status::Error, reply: format!("{e:#}") }));
                     }
+                    turn_changes(&mut agent, &show).await;
                 }
             }
         }
@@ -342,6 +348,12 @@ pub async fn run(base: Config, cfg: Config, spec: Spec, home: PathBuf, session: 
                     match app.key(k) {
                         Action::None => {}
                         Action::Quit => break,
+                        Action::CancelCommand => {
+                            let running = call.lock().unwrap().lock().unwrap().clone();
+                            if let Some((_, token)) = running {
+                                token.cancel();
+                            }
+                        }
                         Action::Interrupt => {
                             cancel.lock().unwrap().cancel();
                             if let Some(c) = shell_cancel.lock().unwrap().take() {
@@ -936,6 +948,15 @@ fn mcp_listing(tx: mpsc::UnboundedSender<ToUi>, home: PathBuf, name: Option<Stri
     });
 }
 
+/// After a turn: what it changed in the files, as one item (nothing when nothing changed or there are no
+/// snapshots). Paths are shown from the working directory.
+async fn turn_changes(agent: &mut crate::RealAgent, show: &impl Fn(Item)) {
+    let Some((files, patch)) = agent.message_changes().await else { return };
+    let root = format!("{}/", agent.workdir.display());
+    let files = files.into_iter().map(|(op, path, _)| (op, path.strip_prefix(&root).unwrap_or(&path).to_string())).collect();
+    show(Item::Changes { files, patch: patch.replace(&root, "") });
+}
+
 /// The conversation as one self-contained page. Everything in it is escaped: replies and outputs are not ours.
 fn export_html(app: &App) -> String {
     fn esc(s: &str) -> String {
@@ -952,7 +973,7 @@ fn export_html(app: &App) -> String {
                 esc(command),
                 esc(result.as_deref().unwrap_or(""))
             )),
-            Item::Diff(d) => body.push_str(&format!("<pre class=\"diff\">{}</pre>\n", esc(d))),
+            Item::Diff(d) | Item::Changes { patch: d, .. } => body.push_str(&format!("<pre class=\"diff\">{}</pre>\n", esc(d))),
             Item::Notice(_) | Item::Error(_) | Item::Thinking(_) => {}
         }
     }

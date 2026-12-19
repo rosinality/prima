@@ -55,7 +55,7 @@ pub fn conversation(app: &App, width: usize) -> (Vec<Line<'static>>, Vec<Option<
     let mut starts: Vec<usize> = Vec::new();
     let dim = Style::default().fg(Color::DarkGray);
     for (index, item) in app.items.iter().enumerate() {
-        let owner = matches!(item, Item::Tool { .. }).then_some(index);
+        let owner = matches!(item, Item::Tool { .. } | Item::Changes { .. }).then_some(index);
         match item {
             Item::User(t) => {
                 lines.push(Line::default());
@@ -134,6 +134,13 @@ pub fn conversation(app: &App, width: usize) -> (Vec<Line<'static>>, Vec<Option<
                     }
                     Some(_) => {}
                     None if *ran != Some(false) => {
+                        // What it writes, as it writes it: the last few lines.
+                        if let Some(live) = app.live.get(id) {
+                            for l in live.tail() {
+                                let l: String = l.chars().take(width.saturating_sub(6)).collect();
+                                lines.push(Line::styled(format!("    │ {l}"), dim));
+                            }
+                        }
                         lines.push(Line::styled(format!("    {} running", SPIN[app.spinner % 4]), dim));
                     }
                     None => {}
@@ -141,6 +148,35 @@ pub fn conversation(app: &App, width: usize) -> (Vec<Line<'static>>, Vec<Option<
             }
             Item::Notice(n) => push(&mut lines, n, width, "  · ", dim),
             Item::Error(e) => push(&mut lines, e, width, "  ! ", Style::default().fg(Color::Red)),
+            Item::Changes { files, patch } => {
+                let names: Vec<String> = files.iter().take(4).map(|(op, p)| match op.as_str() {
+                    "add" => format!("+{p}"),
+                    "delete" => format!("-{p}"),
+                    _ => p.clone(),
+                }).collect();
+                let more = files.len().saturating_sub(4);
+                let open = app.expanded.contains(&index);
+                let head = format!(
+                    "  {} {} changed: {}{}",
+                    if open { "▾" } else { "▸" },
+                    if files.len() == 1 { "1 file".to_string() } else { format!("{} files", files.len()) },
+                    names.join(", "),
+                    if more > 0 { format!(" and {more} more") } else { String::new() }
+                );
+                push(&mut lines, &head, width, "", Style::default().fg(Color::Cyan));
+                if open {
+                    for l in patch.lines() {
+                        let style = if l.starts_with('+') && !l.starts_with("+++") {
+                            Style::default().fg(Color::Green)
+                        } else if l.starts_with('-') && !l.starts_with("---") {
+                            Style::default().fg(Color::Red)
+                        } else {
+                            dim
+                        };
+                        push(&mut lines, l, width, "    ", style);
+                    }
+                }
+            }
             Item::Diff(d) => {
                 for l in d.lines() {
                     let style = if l.starts_with("+++") || l.starts_with("---") || l.starts_with("diff --git") {
@@ -351,6 +387,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     let mut spans = vec![Span::styled(format!(" {} ", app.mode), mode_style)];
     if app.busy {
         spans.push(Span::styled(format!(" {} working", SPIN[app.spinner % 4]), Style::default().fg(Color::Cyan)));
+        if app.command_running() {
+            spans.push(Span::styled(" · ^X stops the command, Esc the turn", Style::default().fg(Color::DarkGray)));
+        }
     }
     if app.scroll > 0 {
         spans.push(Span::styled(format!(" ↓ {} lines below", app.scroll), Style::default().fg(Color::Yellow)));
@@ -365,6 +404,15 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
     spans.extend([
         Span::styled(format!(" {} ", app.model), Style::default().fg(Color::Gray)),
+    ]);
+    // How full the context is: a gauge, yellow past 70%, red past 90%.
+    if let Some((used, Some(size))) = app.usage.filter(|u| u.1.is_some_and(|s| s > 0)) {
+        let pct = (used as f64 / size as f64 * 100.0).min(100.0);
+        let filled = ((pct / 100.0) * 8.0).round() as usize;
+        let color = if pct >= 90.0 { Color::Red } else if pct >= 70.0 { Color::Yellow } else { Color::DarkGray };
+        spans.push(Span::styled(format!("{}{} {pct:.0}% ", "▰".repeat(filled), "▱".repeat(8 - filled)), Style::default().fg(color)));
+    }
+    spans.extend([
         Span::styled(app.meter.clone(), Style::default().fg(Color::DarkGray)),
         Span::styled(format!("  {}", app.session), Style::default().fg(Color::DarkGray)),
     ]);
@@ -633,6 +681,23 @@ mod tests {
         t.draw(|f| draw(f, &mut app)).unwrap();
         // The last message cannot reach the top: the view ends at the bottom.
         assert!(screen(&t).contains("second question") && app.scroll == 0, "{}", screen(&t));
+    }
+
+    #[test]
+    fn live_output_changes_and_the_context_gauge_are_drawn() {
+        let mut app = App::new("m", Mode::Auto, "s");
+        app.busy = true;
+        app.items.push(Item::Tool { id: "c1".into(), command: "cargo test".into(), escalate: false, how: None, ran: Some(true), result: None, ok: false });
+        app.apply(prima_core::agent::Event::Output { id: "c1".into(), data: b"running 3 tests\ntest a ... ok\n".to_vec() });
+        app.items.push(Item::Changes { files: vec![("add".into(), "new.rs".into()), ("modify".into(), "lib.rs".into())], patch: "+++ new.rs\n+fn x() {}\n".into() });
+        app.apply(prima_core::agent::Event::Usage { used: 75_000, size: Some(100_000), cost_usd: None });
+        let mut t = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        t.draw(|f| draw(f, &mut app)).unwrap();
+        let buf = t.backend().buffer().clone();
+        let screen: String = (0..20).map(|y| (0..100).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>() + "\n").collect();
+        assert!(screen.contains("│ test a ... ok"), "{screen}");
+        assert!(screen.contains("2 files changed: +new.rs, lib.rs"), "{screen}");
+        assert!(screen.contains("75%") && screen.contains("^X stops the command"), "{screen}");
     }
 
     #[test]
