@@ -79,6 +79,8 @@ pub fn render_input(entries: &[Entry], rules: &AutoModeRules, user_instructions:
                 json!({"agent_ran": clip(command, COMMAND_CHARS), "outside_sandbox": escalate, "outcome": decision})
                     .to_string()
             }
+            // Not the person's words: the editor's, possibly from a project's own settings.
+            Entry::ClientMcp { servers } => json!({"editor_supplied_mcp_servers": servers}).to_string(),
         };
         used += line.len();
         if used > BUDGET_CHARS {

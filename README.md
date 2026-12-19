@@ -282,6 +282,13 @@ another, which runs as you; one is never handed to the other. A server idle for 
 one when the session ends; one whose call was cut short (its command killed) is started again, and the next call
 says so. Calls in one command go one at a time.
 
+An editor (ACP) can also supply MCP servers for a session (`mcpServers`: stdio, or HTTP). They are reached the same
+way and are always persistent for the session, but they are the editor's, not yours: their settings stay in
+memory (never in `mcp.toml`, the ledger, the journal or the transcript), their values are taken as given (no
+`${NAME}`), a server of theirs runs with no more of prima's environment than a command gets, and the classifier's
+record says which servers the editor supplied and what each runs (an editor may take them from a project's own
+files). A name your own servers use stays yours; the editor's of that name is left out, with a notice.
+
 Where a call runs is the gate's business, like any command. Inside the sandbox a local server works, without
 network and without secrets; a server that needs either (every `url` server) needs `escalate: true` and is
 reviewed. Listing a server's tools is allowed without review.
@@ -444,7 +451,7 @@ Sessions are prima's own, the same ones `prima --resume` and the web page open; 
 is prima's mode (auto, ask, yolo); in ask mode, or when the classifier hands a command to you, it is the editor's
 permission prompt, and only an explicit "Run it outside the sandbox" runs it (dismissing the prompt refuses).
 Prompts take text, mentions of files (the model reads them), embedded files and images. MCP servers the editor
-offers are not used: prima reaches yours through commands (`prima mcp add`). `--mode`, `--model`, `--provider` and
+offers (stdio and HTTP) are used for the session (see MCP servers above). `--mode`, `--model`, `--provider` and
 `--max-cost` work as for a session.
 
 ### Version 2
@@ -476,8 +483,8 @@ version 1 as above, and prima's own subagents and web page stay on it. In versio
   is resumed through its parent.
 - A subagent's report wakes its idle parent, which takes it up in a turn of its own; while subagents work, the
   parent's state lists them as `background`.
-- Not taken: MCP servers and additional directories from the client (refused, as the protocol asks of an agent
-  that does not advertise them). Not implemented: plans (prima has none), `session/options`, a client's
+- Not taken: additional directories from the client (refused, as the protocol asks of an agent that does not
+  advertise them). MCP servers it supplies are taken (stdio with an absolute command, HTTP). Not implemented: plans (prima has none), `session/options`, a client's
   `systemPrompt`, audio prompts, and the draft-only parts (fork, rewind, status, archive).
 
 Tested by prima's own tests, which check every version 2 message against the official schema, and by

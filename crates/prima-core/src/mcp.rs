@@ -60,6 +60,10 @@ pub struct Server {
     /// for each call. `${NAME}` is then read when it starts.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub persistent: bool,
+    /// An ACP client's: its values are taken as given (no `${NAME}`), and it gets nothing of prima's environment
+    /// beyond what a command gets.
+    #[serde(skip)]
+    pub supplied: bool,
 }
 
 /// How a stdio server is started when the caller decides (prima starting it inside the sandbox): the program and
@@ -167,15 +171,36 @@ enum Transport {
 impl Transport {
     fn open(spec: &Server, launch: Option<&Launch>) -> Result<Self> {
         if let Some(url) = &spec.url {
-            let headers = spec.headers.iter().map(|(k, v)| (k.clone(), expand(v))).collect();
+            let headers = spec.headers.iter().map(|(k, v)| (k.clone(), if spec.supplied { v.clone() } else { expand(v) })).collect();
             let client = reqwest::Client::builder().timeout(TIMEOUT).build()?;
             return Ok(Transport::Http { client, url: url.clone(), headers, session: None, version: None, inbox: VecDeque::new() });
         }
         let command = spec.command.as_deref().ok_or_else(|| anyhow!("the server has neither a command nor a url"))?;
+        // bwrap reads its seccomp program from a fixed descriptor; kept open until the server has started.
+        #[cfg(target_os = "linux")]
+        let mut _filter: Option<std::fs::File> = None;
         let mut cmd = match launch {
             Some(l) => {
                 let mut c = tokio::process::Command::new(&l.argv[0]);
                 c.args(&l.argv[1..]).current_dir(&l.cwd).env_clear().envs(l.env.iter().cloned());
+                #[cfg(target_os = "linux")]
+                if l.argv.iter().any(|a| a == "--seccomp") {
+                    let f = crate::sandbox::seccomp_file()?;
+                    let fd = std::os::fd::AsRawFd::as_raw_fd(&f);
+                    // SAFETY: fcntl and dup2 only, between fork and exec; copied above 100 first, so that a file that
+                    // already sits at the target does not stay close-on-exec.
+                    unsafe {
+                        c.pre_exec(move || {
+                            let high = libc::fcntl(fd, libc::F_DUPFD, 100);
+                            if high < 0 || libc::dup2(high, crate::sandbox::SECCOMP_FD) < 0 {
+                                return Err(std::io::Error::last_os_error());
+                            }
+                            libc::close(high);
+                            Ok(())
+                        });
+                    }
+                    _filter = Some(f);
+                }
                 c
             }
             None => {

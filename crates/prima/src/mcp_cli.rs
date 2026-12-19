@@ -101,7 +101,6 @@ pub fn run(home: &Path, action: Option<McpCommand>) -> Result<()> {
             })
         }
         Some(McpCommand::Call { server: name, tool, arguments }) => {
-            let spec = server(home, &name)?;
             let raw = match arguments.as_deref() {
                 Some("-") => {
                     let mut s = String::new();
@@ -118,6 +117,7 @@ pub fn run(home: &Path, action: Option<McpCommand>) -> Result<()> {
             if let Some(done) = through_prima(serde_json::json!({"op": "mcp", "action": "call", "server": name, "tool": tool, "arguments": args}))? {
                 return done;
             }
+            let spec = server(home, &name)?;
             tokio::runtime::Runtime::new()?.block_on(async {
                 let mut c = Client::connect(&spec).await?;
                 let r = c.call(&tool, args).await;

@@ -290,7 +290,7 @@ impl Server {
             "agentCapabilities": {
                 "loadSession": true,
                 "promptCapabilities": {"image": true, "audio": false, "embeddedContext": true},
-                "mcpCapabilities": {"http": false, "sse": false},
+                "mcpCapabilities": {"http": true, "sse": false},
             },
             "authMethods": [],
             "agentInfo": {"name": "prima", "title": "prima", "version": env!("CARGO_PKG_VERSION")},
@@ -424,6 +424,52 @@ pub(crate) fn internal(e: anyhow::Error) -> (i64, String) {
     (-32603, format!("{e:#}"))
 }
 
+/// The MCP servers a client supplies (`mcpServers`), by name, and what was left out and why. Version 2 is strict
+/// (an unknown transport, a relative stdio command or a name given twice is refused); version 1 leaves such a
+/// server out and says so.
+pub(crate) fn client_mcp(params: &Value, v2: bool) -> std::result::Result<(std::collections::BTreeMap<String, prima_core::mcp::Server>, Vec<String>), RpcError> {
+    use prima_core::mcp::Server;
+    let mut out = std::collections::BTreeMap::new();
+    let mut skipped = Vec::new();
+    let pairs = |v: &Value| -> std::collections::BTreeMap<String, String> {
+        v.as_array().into_iter().flatten().filter_map(|p| Some((p["name"].as_str()?.to_string(), p["value"].as_str()?.to_string()))).collect()
+    };
+    for s in params["mcpServers"].as_array().into_iter().flatten() {
+        let name = s["name"].as_str().unwrap_or_default().trim().to_string();
+        let refuse = |why: String| -> std::result::Result<(), RpcError> { if v2 { Err((-32602, why).into()) } else { Ok(()) } };
+        if name.is_empty() {
+            refuse("an MCP server needs a name".into())?;
+            skipped.push("an MCP server without a name".into());
+            continue;
+        }
+        if out.contains_key(&name) {
+            refuse(format!("the MCP server name {name} is given twice"))?;
+            skipped.push(format!("{name} (given twice)"));
+            continue;
+        }
+        let spec = match s["type"].as_str() {
+            None | Some("stdio") if s["command"].is_string() => {
+                let command = s["command"].as_str().unwrap().to_string();
+                if !std::path::Path::new(&command).is_absolute() {
+                    refuse(format!("the MCP server {name}'s command must be an absolute path"))?;
+                }
+                let args = s["args"].as_array().into_iter().flatten().filter_map(|a| a.as_str().map(String::from)).collect();
+                Server { command: Some(command), args, env: pairs(&s["env"]), ..Default::default() }
+            }
+            Some("http") if s["url"].is_string() => {
+                Server { url: Some(s["url"].as_str().unwrap().to_string()), headers: pairs(&s["headers"]), ..Default::default() }
+            }
+            other => {
+                refuse(format!("the MCP server {name}: transport {} is not supported (stdio and http are)", other.unwrap_or("stdio without a command")))?;
+                skipped.push(format!("{name} (transport {} is not supported)", other.unwrap_or("?")));
+                continue;
+            }
+        };
+        out.insert(name, spec);
+    }
+    Ok((out, skipped))
+}
+
 /// Open a session for the client: a new one, or (*load*) one of the person's from before, built as the terminal
 /// builds one and put in the server's table. On a v2 connection (*v2*) its updates take v2's shapes.
 pub(crate) async fn open(server: &Server, params: &Value, load: bool, v2: bool) -> std::result::Result<(String, Arc<Live>), RpcError> {
@@ -482,6 +528,15 @@ pub(crate) async fn open(server: &Server, params: &Value, load: bool, v2: bool) 
             agent.apply_definition(def);
         }
     }
+    // The client's MCP servers, for this session only; those left out are said.
+    let (servers, mut left_out) = client_mcp(params, v2)?;
+    let taken = agent.supply_mcp(servers).map_err(internal)?;
+    left_out.extend(taken.into_iter().map(|n| format!("{n} (your own server of that name is used)")));
+    if !left_out.is_empty() {
+        let text = format!("MCP servers not used: {}", left_out.join("; "));
+        out.notify(&id, if v2 { json!({"sessionUpdate": "notice", "severity": "warning", "title": text}) }
+                        else { json!({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": format!("[prima] {text}\n")}}) });
+    }
     if let Some(st) = &state {
         *st.session.lock().unwrap() = id.clone();
         *st.reply_id.lock().unwrap() = Some(agent.reply_id_handle());
@@ -516,10 +571,6 @@ pub(crate) async fn handle(method: &str, params: Value, server: &Server) -> Repl
             let agent = l.agent.lock().await;
             if load {
                 replay(out, &id, &agent.shown());
-            }
-            if !params["mcpServers"].as_array().is_none_or(|a| a.is_empty()) {
-                out.notify(&id, json!({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text",
-                    "text": "[prima] MCP servers from the editor are not used; prima reaches yours (prima mcp add) through commands\n"}}));
             }
             let mode = agent.mode();
             Ok(if load { json!({"modes": modes(mode)}) } else { json!({"sessionId": id, "modes": modes(mode)}) })

@@ -56,6 +56,8 @@ pub struct V2 {
     pub manager: Mutex<Option<Arc<prima_core::subagents::Manager>>>,
     /// A subagent reported: an idle session wakes to take it up.
     reported: tokio::sync::Notify,
+    /// The background last told, to tell an idle session's change of it.
+    last_background: Mutex<Vec<Value>>,
 }
 
 impl V2 {
@@ -76,6 +78,7 @@ impl V2 {
             child_messages: Default::default(),
             manager: Default::default(),
             reported: tokio::sync::Notify::new(),
+            last_background: Default::default(),
         }
     }
 
@@ -129,6 +132,7 @@ pub fn initialize_result() -> Value {
         "capabilities": {
             "session": {
                 "prompt": {"image": {}, "embeddedContext": {}},
+                "mcp": {"stdio": {}, "http": {}},
                 "delete": {},
                 "title": {},
             },
@@ -164,6 +168,7 @@ fn terminal_id(tool: &str) -> String {
 
 fn with_background(mut u: Value, st: &V2) -> Value {
     let background = st.background();
+    *st.last_background.lock().unwrap() = background.clone();
     if !background.is_empty() {
         u["background"] = json!(background);
     }
@@ -260,6 +265,10 @@ pub fn event(out: &Out, session: &str, st: &V2, current: &Mutex<String>, e: &Eve
             u
         }
         Event::Subagents(list) => {
+            // An idle session whose background changed says so: the state is a snapshot, told again.
+            if !st.running.load(Ordering::SeqCst) && *st.last_background.lock().unwrap() != st.background() {
+                st.send(out, session, with_background(state("idle", Some("end_turn"), None), st));
+            }
             for info in list {
                 let Some(child) = &info.session else { continue };
                 let u = subagent_update(info, &st.cwd);
@@ -645,6 +654,7 @@ pub async fn handle(method: &str, params: Value, server: &Server) -> Reply {
                 return Err(child_refused());
             }
             let open_already = server.sessions.lock().unwrap().get(&sid).cloned();
+            let open_already_was = open_already.is_some();
             let live = match open_already {
                 Some(l) => l,
                 None => {
@@ -653,6 +663,13 @@ pub async fn handle(method: &str, params: Value, server: &Server) -> Reply {
                 }
             };
             let st = live.v2.clone().ok_or_else(|| no_session(&sid, "the session is open on a version 1 connection"))?;
+            if open_already_was {
+                // Already open here: the servers this resume names replace the earlier ones.
+                if let Ok(mut agent) = live.agent.try_lock() {
+                    let (servers, _) = crate::acp::client_mcp(&params, true)?;
+                    agent.supply_mcp(servers).map_err(internal)?;
+                }
+            }
             let session = Session::open(&server.home, &sid).map_err(|e| no_session(&sid, &format!("{e:#}")))?;
             *st.hold.lock().unwrap() = Some(Vec::new());
             if replay_all {
@@ -816,12 +833,10 @@ pub async fn handle(method: &str, params: Value, server: &Server) -> Reply {
     }
 }
 
-/// What prima does not take at session setup: MCP servers (prima reaches the person's own through commands) and
-/// additional directories.
+/// What prima checks at session setup: the client's MCP servers are well formed, and no additional directories
+/// (not supported).
 fn check_setup(params: &Value) -> Result<(), RpcError> {
-    if params["mcpServers"].as_array().is_some_and(|a| !a.is_empty()) {
-        return Err((-32602, "prima does not take MCP servers from the client; it reaches the person's own (prima mcp add) through commands".to_string()).into());
-    }
+    crate::acp::client_mcp(params, true)?;
     if params["additionalDirectories"].as_array().is_some_and(|a| !a.is_empty()) {
         return Err((-32602, "additional directories are not supported".to_string()).into());
     }

@@ -1722,8 +1722,9 @@ fn acp_2_asks_for_a_subagent_under_its_session_and_wakes_its_idle_parent() {
     let at = c.mark();
     c.call("session/prompt", json!({"sessionId": sid, "prompt": [{"type": "text", "text": "start one"}]}));
     // The parent's turn ends while the subagent works on: it is in the background.
-    let idle = c.idle_since(at);
+    c.idle_since(at);
     let child = c.update_since(at, |u| u["sessionUpdate"] == "subagent_update")["params"]["update"]["sessionId"].as_str().unwrap().to_string();
+    let idle = c.update_since(at, |u| u["state"] == "idle" && u["background"].is_array());
     assert_eq!(idle["params"]["update"]["background"], json!([{"type": "subagent", "sessionId": child}]), "{idle}");
     // The subagent's command outside the sandbox is put to the person under the subagent's session.
     let ask = c.message_since(at, |v| v["method"] == "session/request_permission");
@@ -1731,12 +1732,19 @@ fn acp_2_asks_for_a_subagent_under_its_session_and_wakes_its_idle_parent() {
     c.acp.send(json!({"jsonrpc": "2.0", "id": ask["id"], "result": {"outcome": {"outcome": "selected", "optionId": "allow"}}}));
     // Its report wakes the idle parent, which takes it up in a turn of its own.
     let after = c.mark();
-    c.update_since(after, |u| u["state"] == "running");
-    let idle = c.idle_since(after + 1);
+    let parent = |v: &Value| v["method"] == "session/update" && v["params"]["sessionId"] == sid.as_str();
+    let running = c.message_since(after, |v| parent(v) && v["params"]["update"]["state"] == "running");
+    let woke = after + c.acp.seen[after..].iter().position(|v| *v == running).unwrap();
+    let idle = c.message_since(woke + 1, |v| parent(v) && v["params"]["update"]["state"] == "idle");
     assert_eq!(idle["params"]["update"]["stopReason"], "end_turn");
     assert!(work.parent().unwrap().join("child-out.txt").exists());
+    let reqs: Vec<String> = seen.lock().unwrap().iter().map(|r| {
+        let m = r.body["messages"].to_string();
+        format!("job={} report={} n={}", m.contains("JOB:"), m.contains("Subagent a1"), r.body["messages"].as_array().unwrap().len())
+    }).collect();
     let last = seen.lock().unwrap().last().unwrap().body["messages"].to_string();
-    assert!(last.contains("Subagent a1"), "the parent was given the report: {last}");
+    let states: Vec<String> = c.acp.seen.iter().filter(|v| parent(v)).map(|v| { let u = &v["params"]["update"]; format!("{}:{}{}", u["sessionUpdate"].as_str().unwrap_or(""), u["state"].as_str().unwrap_or(""), u["title"].as_str().map(|t| format!(" {t}")).unwrap_or_default()) }).collect();
+    assert!(last.contains("Subagent a1"), "the parent was given the report: {reqs:?} {states:?}");
     schema.check_all(&c.acp.seen, &c.calls);
 }
 
@@ -1812,4 +1820,57 @@ fn a_persistent_mcp_server_keeps_its_state_per_side_of_the_sandbox() {
     assert!(has(5, "was started again") && has(5, "count 1"), "after a call cut short it starts afresh: {:?}", results.get(5));
     assert!(has(6, "write denied"), "a sandboxed command's server runs in the sandbox: {:?}", results.get(6));
     assert!(!home.join("probe.txt").exists());
+}
+
+#[test]
+fn an_acp_client_supplies_mcp_servers_kept_in_memory_only() {
+    if !prima_core::sandbox::available() {
+        return eprintln!("no sandbox on this system; skipped");
+    }
+    let exe = std::path::Path::new(env!("CARGO_BIN_EXE_prima")).canonicalize().unwrap().display().to_string();
+    let e2 = exe.clone();
+    let (port, seen) = serve(move |body, _| {
+        let bump = format!("{e2} mcp call edctr bump");
+        match body["messages"].to_string().matches("tool_result").count() {
+            0 => sse(&[json!({"type": "tool_use", "id": "m1", "input": {"command": bump}})], "tool_use"),
+            1 => sse(&[json!({"type": "tool_use", "id": "m2", "input": {"command": bump}})], "tool_use"),
+            _ => sse(&[json!({"type": "text", "text": "done"})], "end_turn"),
+        }
+    });
+    let (_root, home, work) = setup(port);
+    let script = home.join("counter.py");
+    std::fs::write(&script, COUNTER_SERVER).unwrap();
+    let python = ["/usr/bin/python3", "/opt/homebrew/bin/python3", "/usr/local/bin/python3"].into_iter().find(|p| std::path::Path::new(p).exists()).unwrap();
+    let secret = "s3cr3t-value-from-the-editor";
+    let servers = json!([{"type": "stdio", "name": "edctr", "command": python, "args": [script],
+                          "env": [{"name": "EDITOR_TOKEN", "value": secret}, {"name": "PLAIN", "value": "hello"}]}]);
+    let mut c = Acp2::start(&home, &[]);
+    // Version 2 refuses what it cannot take.
+    let r = c.call("session/new", json!({"cwd": work, "mcpServers": [{"type": "stdio", "name": "x", "command": "python3"}]}));
+    assert_eq!(r["error"]["code"], -32602, "a relative command: {r}");
+    let r = c.call("session/new", json!({"cwd": work, "mcpServers": [{"type": "sse", "name": "x", "url": "http://h"}]}));
+    assert_eq!(r["error"]["code"], -32602, "an unadvertised transport: {r}");
+    let sid = c.call("session/new", json!({"cwd": work, "mcpServers": servers}))["result"]["sessionId"].as_str().unwrap().to_string();
+    let at = c.mark();
+    c.call("session/prompt", json!({"sessionId": sid, "prompt": [{"type": "text", "text": "count with the editor's server"}]}));
+    c.idle_since(at);
+    let seen = seen.lock().unwrap();
+    assert!(seen[0].body["messages"].to_string().contains("- edctr"), "the model is told its name");
+    let last = |n: usize| seen[n].body["messages"].as_array().unwrap().last().unwrap().to_string();
+    assert!(last(1).contains("count 1") && last(2).contains("count 2"), "it is kept between commands: {} / {}", last(1), last(2));
+    // Its values are nowhere on disk: not the ledger, the journal, the transcript or the settings.
+    let mut stack = vec![home.clone()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if let Ok(t) = std::fs::read(&p) {
+                assert!(!String::from_utf8_lossy(&t).contains(secret), "{} holds the editor's value", p.display());
+            }
+        }
+    }
+    let ledger = std::fs::read_to_string(home.join("sessions").join(&sid).join("state/ledger.jsonl")).unwrap();
+    assert!(ledger.contains("client_mcp") && ledger.contains(&format!("runs {python}")), "{ledger}");
+    Schema::load().check_all(&c.acp.seen, &c.calls);
 }

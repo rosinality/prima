@@ -96,9 +96,11 @@ impl Pool {
         pool
     }
 
-    /// The client's servers for this session, replacing any earlier set.
+    /// The client's servers for this session, replacing any earlier set (and the copies of them running).
     pub fn set_supplied(&self, servers: BTreeMap<String, Server>) {
-        *self.supplied.lock().unwrap() = servers;
+        let servers: BTreeMap<String, Server> = servers.into_iter().map(|(k, s)| (k, Server { supplied: true, persistent: true, ..s })).collect();
+        let old = std::mem::replace(&mut *self.supplied.lock().unwrap(), servers);
+        self.servers.lock().unwrap().retain(|k, _| !old.contains_key(&k.name));
     }
 
     pub fn supplied_names(&self) -> Vec<String> {
@@ -137,10 +139,25 @@ impl Pool {
     /// How a stdio server starts on *side*: inside the sandbox through the same wrapper as a command, with the
     /// sandbox's environment (no secrets), in the server's own directory, never the command's.
     fn launch(&self, spec: &Server, side: Side) -> Result<Option<Launch>> {
-        if side == Side::Person {
-            return Ok(None);
-        }
         let command = spec.command.as_deref().ok_or_else(|| anyhow!("the server has neither a command nor a url"))?;
+        if side == Side::Person {
+            if !spec.supplied {
+                // The person's own, as they set it up: started as a per-call server is.
+                return Ok(None);
+            }
+            // A client's runs as the person, with what a command outside the sandbox gets (no prima keys), and
+            // its own values as given.
+            let mut env = crate::bash::child_env(Profile::Escalated, &self.secret_envs);
+            for (k, v) in &spec.env {
+                env.retain(|(n, _)| n != k);
+                env.push((k.clone(), v.clone()));
+            }
+            let mut argv = vec![command.to_string()];
+            argv.extend(spec.args.iter().cloned());
+            let cwd = mcp::start_dir(spec, &self.home);
+            let _ = std::fs::create_dir_all(&cwd);
+            return Ok(Some(Launch { argv, env, cwd }));
+        }
         let env = crate::bash::child_env(Profile::Contained, &self.secret_envs);
         let lookup = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
         let mut full = env.clone();
@@ -151,7 +168,7 @@ impl Pool {
                 continue;
             }
             full.retain(|(n, _)| n != k);
-            full.push((k.clone(), mcp::expand_with(v, &lookup)));
+            full.push((k.clone(), if spec.supplied { v.clone() } else { mcp::expand_with(v, &lookup) }));
         }
         let dir = mcp::start_dir(spec, &self.home);
         let _ = std::fs::create_dir_all(&dir);

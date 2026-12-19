@@ -93,6 +93,22 @@ impl crate::broker::Broker for CommandBroker {
     }
 }
 
+/// What a client's server runs or reaches, for the ledger: the program, or the URL without credentials or query.
+fn describe_supplied(s: &crate::mcp::Server) -> String {
+    match (&s.command, &s.url) {
+        (Some(c), _) => format!("runs {c}"),
+        (None, Some(u)) => {
+            let no_query = u.split(['?', '#']).next().unwrap_or_default();
+            let clean = match no_query.split_once("://") {
+                Some((scheme, rest)) => format!("{scheme}://{}", rest.rsplit_once('@').map(|(_, h)| h).unwrap_or(rest)),
+                None => no_query.to_string(),
+            };
+            format!("reaches {clean}")
+        }
+        _ => "unknown".into(),
+    }
+}
+
 /// Variables kept from every command (and server) besides the usual: a custom key variable, the person's excludes.
 fn secret_envs_of(cfg: &Config) -> Vec<String> {
     cfg.api_key_env.iter().cloned().chain(cfg.shell_environment_policy.exclude.iter().cloned()).collect()
@@ -721,9 +737,28 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
         self.reply_id.clone()
     }
 
-    /// The session's MCP pool: where an ACP client's servers are given.
-    pub fn mcp_pool(&self) -> Arc<crate::mcp_pool::Pool> {
-        self.mcp.clone()
+    /// The MCP servers an ACP client supplies for this session: kept in memory only, named to the model, and
+    /// recorded in the ledger (names and what they run, no values) for the classifier. A name the person's own
+    /// servers use stays theirs; the client's is left out, and returned.
+    pub fn supply_mcp(&mut self, servers: std::collections::BTreeMap<String, crate::mcp::Server>) -> Result<Vec<String>> {
+        let own = crate::mcp::load(&self.home).unwrap_or_default();
+        let (taken, servers): (std::collections::BTreeMap<_, _>, std::collections::BTreeMap<_, _>) = servers.into_iter().partition(|(n, _)| own.contains_key(n));
+        let before = self.mcp.supplied_names();
+        let names: Vec<String> = servers.keys().cloned().collect();
+        if !servers.is_empty() {
+            let described = servers.iter().map(|(n, s)| (n.clone(), describe_supplied(s))).collect();
+            self.ledger.append(Entry::ClientMcp { servers: described })?;
+        }
+        self.mcp.set_supplied(servers);
+        // A session already under way learns of them from a note; a new one from its first message.
+        if names != before && !self.messages.is_empty() && !names.is_empty() {
+            let cmd = format!("{} mcp", crate::mcp::own_command());
+            self.notes.push(format!(
+                "[harness] The editor provides MCP servers for this session, reached like the others (`{cmd} tools <server>`, `{cmd} call <server> <tool> '<JSON>'`): {}",
+                names.join(", ")
+            ));
+        }
+        Ok(taken.into_keys().collect())
     }
 
     /// The command running now and its cancel, for an interface that can stop one command and let the turn go on.

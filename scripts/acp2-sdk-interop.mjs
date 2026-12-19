@@ -81,7 +81,8 @@ try {
   await app.connectWith(stream, async (ctx) => {
     const init = await ctx.request("initialize", { protocolVersion: 2, info: { name: "sdk-interop", version: "1" }, capabilities: {} });
     check(init.protocolVersion === 2, "initialize negotiates version 2");
-    const s = await ctx.request("session/new", { cwd: work });
+    check(init.capabilities?.session?.mcp?.stdio !== undefined, "MCP servers from the client are advertised");
+    const s = await ctx.request("session/new", { cwd: work, mcpServers: [{ type: "stdio", name: "noop", command: "/usr/bin/true", args: [], env: [] }] });
     check(s.configOptions?.some((o) => o.configId === "mode" && o.currentValue === "ask"), "session/new carries config options");
     const sid = s.sessionId;
 

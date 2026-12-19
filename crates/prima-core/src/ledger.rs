@@ -20,6 +20,10 @@ pub enum Entry {
     Delegated { text: String },
     /// A command the model ran or asked to run, with what was decided about it.
     Command { command: String, escalate: bool, decision: String, reason: Option<String> },
+    /// MCP servers an ACP client (the editor) supplied for the session: their names and what each runs or reaches
+    /// (no environment, header or argument values). Not the person's own setup: an editor may read them from a
+    /// project's files.
+    ClientMcp { servers: Vec<(String, String)> },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
