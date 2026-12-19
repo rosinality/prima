@@ -854,6 +854,11 @@ pub async fn handle(method: &str, params: Value, server: &Server) -> Reply {
             p["cwd"] = json!(cwd);
             let (id, live) = Box::pin(open(server, &p, true, true)).await?;
             let (config, commands) = session_setup(&live).await;
+            if let Some(t) = copy.title() {
+                let st = live.v2.clone().unwrap();
+                st.titled.store(true, Ordering::SeqCst);
+                st.send(out, &id, json!({"sessionUpdate": "session_info_update", "title": t}));
+            }
             Ok(json!({"sessionId": id, "configOptions": config, "availableCommands": commands}))
         }
         // Draft: back to a cursor; the conversation after it goes (the files stay), and the session keeps its id.

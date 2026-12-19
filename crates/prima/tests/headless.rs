@@ -1927,6 +1927,8 @@ fn acp_2_cursors_fork_and_rewind() {
     let r = c.call("session/fork", json!({"sessionId": sid, "cwd": other}));
     let whole = r["result"]["sessionId"].as_str().unwrap_or_else(|| panic!("{r}")).to_string();
     assert_ne!(whole, sid);
+    assert!(c.updates(&whole).iter().any(|u| u["sessionUpdate"] == "session_info_update" && u["title"] == "first (fork)"),
+        "the copy is named after the original: {:?}", c.updates(&whole));
     // At a cursor: only what came before the second message.
     let part = c.call("session/fork", json!({"sessionId": sid, "cwd": work, "cursorId": "m1"}))["result"]["sessionId"].as_str().unwrap().to_string();
     let texts = |c: &Acp2, s: &str| c.updates(s).into_iter().filter(|u| u["sessionUpdate"] == "user_message").map(|u| u["content"][0]["text"].as_str().unwrap().to_string()).collect::<Vec<_>>();

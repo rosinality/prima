@@ -99,7 +99,8 @@ impl Session {
     pub fn fork(&self, home: &Path) -> Result<Self> {
         let new = Self::create(home)?;
         copy_dir(&self.dir, &new.dir).context("copying the session")?;
-        if let Some(t) = self.title() {
+        // Named as the original is shown: its title, else its first message.
+        if let Some(t) = self.title().or_else(|| self.first_message().map(|m| m.lines().next().unwrap_or_default().chars().take(80).collect())) {
             new.set_title(&format!("{t} (fork)"))?;
         }
         Ok(new)
