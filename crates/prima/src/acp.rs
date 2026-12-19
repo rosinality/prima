@@ -240,6 +240,8 @@ pub struct Server {
     version: std::sync::atomic::AtomicU64,
     /// Whether a request other than `initialize` has come, after which `initialize` is refused.
     started: std::sync::atomic::AtomicBool,
+    /// The client said it can rewind a session (v2 draft `capabilities.session.rewind`): its cursors may offer it.
+    pub(crate) client_rewind: std::sync::atomic::AtomicBool,
 }
 
 impl Server {
@@ -254,6 +256,7 @@ impl Server {
             home,
             version: Default::default(),
             started: Default::default(),
+            client_rewind: Default::default(),
         })
     }
 
@@ -282,6 +285,7 @@ impl Server {
             return Err((-32600, "initialize with another protocol version must come before any other request".to_string()).into());
         }
         self.version.store(version, Ordering::SeqCst);
+        self.client_rewind.store(params["capabilities"]["session"]["rewind"].is_object(), Ordering::SeqCst);
         if version == PROTOCOL_VERSION_2 {
             return Ok(crate::acp2::initialize_result());
         }
@@ -492,7 +496,7 @@ pub(crate) async fn open(server: &Server, params: &Value, load: bool, v2: bool) 
         return Err((-32603, "no sandbox is available on this system; start prima acp --mode yolo to go without one".to_string()).into());
     }
     let current: Arc<Mutex<String>> = Default::default();
-    let state = v2.then(|| Arc::new(crate::acp2::V2::new(cwd.clone())));
+    let state = v2.then(|| Arc::new(crate::acp2::V2::new(cwd.clone(), server.client_rewind.load(std::sync::atomic::Ordering::SeqCst))));
     let approver = Arc::new(AcpApprover { out: out.clone(), session: id.clone(), current: current.clone(), v2: state.clone() });
     let (o, sid, cur, st) = (out.clone(), id.clone(), current.clone(), state.clone());
     let events: prima_core::agent::EventFn = Arc::new(move |e| match &st {

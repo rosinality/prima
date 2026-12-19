@@ -203,6 +203,7 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
     ) -> Result<Self> {
         let spec = provider::resolve(&cfg)?;
         session.pin_provider(&spec.name)?;
+        let moved = session.workdir().filter(|w| *w != workdir);
         session.set_workdir(&workdir)?;
         let meta: Meta = std::fs::read(session.meta_path())
             .ok()
@@ -267,6 +268,14 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
             def_refuse: None,
             wait_for_subagents: false,
         };
+        a.notes.extend(crate::session::pending_notes(&a.session.state_dir()));
+        if let Some(was) = moved.filter(|_| !a.messages.is_empty()) {
+            a.notes.push(format!(
+                "[harness] This session now works in {} (it was {}): commands run there, and paths from before may not apply.",
+                a.workdir.display(),
+                was.display()
+            ));
+        }
         a.snapshots = crate::snapshot::Snapshots::new(&a.home, &a.workdir, &a.session.id);
         a.save()?;
         Ok(a)
@@ -891,6 +900,7 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
         for n in std::mem::take(&mut self.notes) {
             self.push_user_text(&n);
         }
+        crate::session::clear_pending_notes(&self.session.state_dir());
         self.push_attached(attached);
         self.push_user_text(text);
         let journal_at = self.journal.len();
@@ -1279,6 +1289,21 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
     /// dropped, the files are put back as they were then, and the message is returned to be edited and sent again.
     /// The ledger keeps everything, and records that the person withdrew what they said from there on.
     pub async fn rewind(&mut self, index: usize) -> Result<String> {
+        self.rewind_to(index, true).await
+    }
+
+    /// As [`rewind`], the conversation only: the files stay as they are (an editor's rewind, which says nothing of
+    /// files).
+    pub async fn rewind_conversation(&mut self, index: usize) -> Result<String> {
+        self.rewind_to(index, false).await
+    }
+
+    /// The points this session can be forked from or rewound to.
+    pub fn cursors(&self) -> Vec<crate::cursors::Cursor> {
+        crate::cursors::cursors(&self.session.state_dir(), &self.messages)
+    }
+
+    async fn rewind_to(&mut self, index: usize, files: bool) -> Result<String> {
         if self.subagents_working() > 0 {
             anyhow::bail!("subagents are working in this folder; pause or stop them first (/agents)");
         }
@@ -1291,7 +1316,7 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
             anyhow::bail!("the conversation before that message has changed since (an edit or a compaction), so it cannot be rewound there; /undo still puts the files back");
         }
         let mut restored = String::new();
-        if let (Ok(snaps), false) = (self.snapshots.clone(), r.tree.is_empty()) {
+        if let (Ok(snaps), false, true) = (self.snapshots.clone(), r.tree.is_empty(), files) {
             let tree = r.tree.clone();
             let (_, changed, removed) = tokio::task::spawn_blocking(move || snaps.restore(&tree)).await??;
             restored = format!("; files: {changed} restored, {removed} removed");

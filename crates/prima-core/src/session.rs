@@ -193,6 +193,25 @@ impl Info {
     }
 }
 
+/// A note for the model at the session's next message, kept on disk until a process opens the session and takes it
+/// up (`state/notes.json`, a list of strings).
+pub fn add_pending_note(state_dir: &Path, note: &str) -> Result<()> {
+    let path = state_dir.join("notes.json");
+    let mut notes: Vec<String> = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    notes.push(note.to_string());
+    std::fs::write(&path, serde_json::to_vec(&notes)?)?;
+    Ok(())
+}
+
+/// The notes waiting for the model; they stay on disk until [`clear_pending_notes`] (once given to it).
+pub fn pending_notes(state_dir: &Path) -> Vec<String> {
+    std::fs::read(state_dir.join("notes.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+pub fn clear_pending_notes(state_dir: &Path) {
+    let _ = std::fs::remove_file(state_dir.join("notes.json"));
+}
+
 fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(to)?;
     for e in std::fs::read_dir(from)? {

@@ -10,6 +10,7 @@ pub mod chat;
 pub mod classifier;
 pub mod compaction;
 pub mod config;
+pub mod cursors;
 pub mod fake;
 pub mod gate;
 pub mod hooks;

@@ -483,9 +483,16 @@ version 1 as above, and prima's own subagents and web page stay on it. In versio
   is resumed through its parent.
 - A subagent's report wakes its idle parent, which takes it up in a turn of its own; while subagents work, the
   parent's state lists them as `background`.
+- From the draft (`schema.unstable.json`), for a client that declares `capabilities.session.rewind`:
+  `cursor_update`s before each message you sent and after each turn's last reply, `session/fork` (the whole
+  conversation, or up to a cursor, into any folder: a copy made for a git worktree is told where it now works and
+  stays resumable there, with a full replay; it does not take the original's subagents or undo snapshots), and
+  `session/rewind` to a cursor (the conversation only, the files stay; `session_rewound` comes before the answer).
+  Cursors exist only while the conversation before them is unchanged (no edit or compaction since). The
+  initialize result's `_meta.steering.supported` says a prompt sent mid-turn is taken at the model's next step.
 - Not taken: additional directories from the client (refused, as the protocol asks of an agent that does not
   advertise them). MCP servers it supplies are taken (stdio with an absolute command, HTTP). Not implemented: plans (prima has none), `session/options`, a client's
-  `systemPrompt`, audio prompts, and the draft-only parts (fork, rewind, status, archive).
+  `systemPrompt`, audio prompts, and the draft's status and archive.
 
 Tested by prima's own tests, which check every version 2 message against the official schema, and by
 `scripts/acp2-sdk-interop.mjs`, which drives prima with the official TypeScript SDK's experimental version 2

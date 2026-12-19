@@ -58,10 +58,16 @@ pub struct V2 {
     reported: tokio::sync::Notify,
     /// The background last told, to tell an idle session's change of it.
     last_background: Mutex<Vec<Value>>,
+    /// Whether the client has been told the session's title (its first message, unless it was named).
+    titled: AtomicBool,
+    /// The client can rewind: cursors that allow it say so.
+    rewind: bool,
+    /// Cursors as last told, by id.
+    cursors_sent: Mutex<HashMap<String, Value>>,
 }
 
 impl V2 {
-    pub fn new(cwd: PathBuf) -> Self {
+    pub fn new(cwd: PathBuf, rewind: bool) -> Self {
         Self {
             cwd,
             hold: Default::default(),
@@ -79,6 +85,9 @@ impl V2 {
             manager: Default::default(),
             reported: tokio::sync::Notify::new(),
             last_background: Default::default(),
+            titled: AtomicBool::new(false),
+            rewind,
+            cursors_sent: Default::default(),
         }
     }
 
@@ -133,11 +142,16 @@ pub fn initialize_result() -> Value {
             "session": {
                 "prompt": {"image": {}, "embeddedContext": {}},
                 "mcp": {"stdio": {}, "http": {}},
+                // Draft: a session can be forked, whole or from a cursor.
+                "fork": {},
                 "delete": {},
                 "title": {},
             },
         },
         "authMethods": [],
+        // A prompt sent while the model works is taken at its next step (after the command it is running), not
+        // after the turn: the client may send at once.
+        "_meta": {"steering": {"supported": true}},
     })
 }
 
@@ -204,6 +218,13 @@ pub fn event(out: &Out, session: &str, st: &V2, current: &Mutex<String>, e: &Eve
             json!({"sessionUpdate": "notice", "severity": "warning", "title": format!("retrying in {wait_s:.0}s: {reason}")})
         }
         Event::Inserted(messages) => {
+            // A session without a name is called by its first message, as prima's lists call it.
+            if let Some((_, first)) = messages.first()
+                && !st.titled.swap(true, Ordering::SeqCst)
+            {
+                let title: String = first.lines().next().unwrap_or_default().chars().take(80).collect();
+                st.send(out, session, json!({"sessionUpdate": "session_info_update", "title": title}));
+            }
             for (id, t) in messages {
                 st.send(out, session, json!({"sessionUpdate": "user_message", "messageId": id, "content": [text(t)]}));
                 if let Some(w) = st.waiters.lock().unwrap().remove(id) {
@@ -291,6 +312,46 @@ pub fn event(out: &Out, session: &str, st: &V2, current: &Mutex<String>, e: &Eve
         Event::Delivered(_) | Event::Meter(_) | Event::TurnEnd { .. } => return,
     };
     st.send(out, session, update);
+}
+
+/// The session's cursors as `cursor_update`s (a draft of v2): one before each message the person sent and one
+/// after each turn's last reply, each offering a fork, and a rewind when the client can do one, while the
+/// conversation before it is unchanged.
+fn cursor_updates(session: &Session, rewind: bool) -> Vec<Value> {
+    let messages = prima_core::transcript::read_bytes(&session.transcript_path())
+        .and_then(|b| prima_core::transcript::parse(&b).ok())
+        .unwrap_or_default();
+    prima_core::cursors::cursors(&session.state_dir(), &messages)
+        .into_iter()
+        .map(|c| {
+            let mut caps = json!({});
+            if c.intact {
+                caps["fork"] = json!({});
+                if rewind && c.at.is_some() {
+                    caps["rewind"] = json!({});
+                }
+            }
+            json!({"sessionUpdate": "cursor_update", "cursorId": c.id, "capabilities": caps,
+                   "anchor": {"type": c.kind, "messageId": c.message_id, "position": c.position}})
+        })
+        .collect()
+}
+
+/// Tell the client the cursors that are new or changed since it was last told.
+fn send_cursors(out: &Out, sid: &str, st: &V2, session: &Session) {
+    // A draft update: only for a client that said it takes the draft's cursors (by declaring rewind).
+    if !st.rewind {
+        return;
+    }
+    for u in cursor_updates(session, st.rewind) {
+        let id = u["cursorId"].as_str().unwrap_or_default().to_string();
+        let mut sent = st.cursors_sent.lock().unwrap();
+        if sent.get(&id) != Some(&u) {
+            sent.insert(id, u.clone());
+            drop(sent);
+            st.send(out, sid, u);
+        }
+    }
 }
 
 /// A subagent as v2 shows one: its session, task and state.
@@ -523,6 +584,16 @@ fn replay(out: &Out, session: &str, journal: &Journal, parent: Option<&str>) {
     }
 }
 
+fn cursor(session: &Session, id: &str) -> Result<prima_core::cursors::Cursor, RpcError> {
+    let messages = prima_core::transcript::read_bytes(&session.transcript_path())
+        .and_then(|b| prima_core::transcript::parse(&b).ok())
+        .unwrap_or_default();
+    prima_core::cursors::cursors(&session.state_dir(), &messages)
+        .into_iter()
+        .find(|c| c.id == id)
+        .ok_or_else(|| (-32602, format!("no cursor {id} in this session")).into())
+}
+
 fn live_session(server: &Server, id: &str) -> Result<Arc<Live>, RpcError> {
     if is_child(server, id) {
         return Err(child_refused());
@@ -609,6 +680,10 @@ async fn run_turns(out: Out, session: String, live: Arc<Live>, mut first: Start)
             Ok(None) => state("idle", Some("end_turn"), None),
             Err(e) => state("idle", Some("error"), Some(&format!("{e:#}"))),
         };
+        // Where the conversation can now be forked from or rewound to.
+        if let Ok(s) = Session::open(&agent.home, &session) {
+            send_cursors(&out, &session, &st, &s);
+        }
         // What the files changed in this message, as one diff.
         if let Some((changes, patch)) = agent.message_changes().await {
             let changes: Vec<Value> = changes
@@ -674,6 +749,8 @@ pub async fn handle(method: &str, params: Value, server: &Server) -> Reply {
             *st.hold.lock().unwrap() = Some(Vec::new());
             if replay_all {
                 replay(out, &sid, &Journal::new(&session.state_dir()), None);
+                st.cursors_sent.lock().unwrap().clear();
+                send_cursors(out, &sid, &st, &session);
                 // Its subagents, each with its own conversation and its own replay_complete.
                 let manager = st.manager.lock().unwrap().clone();
                 let children = manager.map(|m| m.info()).unwrap_or_default();
@@ -710,6 +787,7 @@ pub async fn handle(method: &str, params: Value, server: &Server) -> Reply {
             if let Ok(m) = std::fs::metadata(session.transcript_path()).and_then(|m| m.modified()) {
                 info["updatedAt"] = json!(rfc3339(m));
             }
+            st.titled.store(true, Ordering::SeqCst);
             out.notify(&sid, info);
             let (config, commands) = match live.agent.try_lock() {
                 Ok(agent) => {
@@ -727,7 +805,8 @@ pub async fn handle(method: &str, params: Value, server: &Server) -> Reply {
             Ok(json!({"configOptions": config, "availableCommands": commands}))
         }
         "session/list" => {
-            let cwd = params["cwd"].as_str().map(PathBuf::from);
+            // Compared as the sessions record theirs: resolved (macOS's /var is /private/var).
+            let cwd = params["cwd"].as_str().map(|c| PathBuf::from(c).canonicalize().unwrap_or_else(|_| PathBuf::from(c)));
             let skip = match params["cursor"].as_str() {
                 None => 0,
                 Some(c) => c.strip_prefix("o").and_then(|n| n.parse::<usize>().ok()).ok_or((-32602, "unknown cursor".to_string()))?,
@@ -750,6 +829,52 @@ pub async fn handle(method: &str, params: Value, server: &Server) -> Reply {
             close(server, &sid).await;
             Ok(json!({}))
         }
+        // Draft: a copy of the session, whole or up to a cursor, in the folder given; opened here, to be resumed.
+        "session/fork" => {
+            if is_child(server, &sid) {
+                return Err(child_refused());
+            }
+            check_setup(&params)?;
+            let cwd = params["cwd"].as_str().map(PathBuf::from).filter(|p| p.is_absolute()).ok_or((-32602, "cwd must be an absolute path".to_string()))?;
+            let cwd = cwd.canonicalize().map_err(|e| (-32602, format!("{}: {e}", cwd.display())))?;
+            let src = Session::open(&server.home, &sid).map_err(|e| no_session(&sid, &format!("{e:#}")))?;
+            let at = match params["cursorId"].as_str() {
+                None => None,
+                Some(c) => {
+                    let found = cursor(&src, c)?;
+                    if !found.intact {
+                        return Err((-32602, "the conversation before that cursor has changed since (an edit or a compaction)".to_string()).into());
+                    }
+                    found.at
+                }
+            };
+            let copy = prima_core::cursors::fork(&server.home, &src, at, Some(&cwd)).map_err(|e| (-32602, format!("{e:#}")))?;
+            let mut p = params.clone();
+            p["sessionId"] = json!(copy.id);
+            p["cwd"] = json!(cwd);
+            let (id, live) = Box::pin(open(server, &p, true, true)).await?;
+            let (config, commands) = session_setup(&live).await;
+            Ok(json!({"sessionId": id, "configOptions": config, "availableCommands": commands}))
+        }
+        // Draft: back to a cursor; the conversation after it goes (the files stay), and the session keeps its id.
+        "session/rewind" => {
+            let live = live_session(server, &sid)?;
+            let st = live.v2.clone().unwrap();
+            let session = Session::open(&server.home, &sid).map_err(|e| no_session(&sid, &format!("{e:#}")))?;
+            let cursor_id = params["cursorId"].as_str().ok_or((-32602, "cursorId is required".to_string()))?;
+            let found = cursor(&session, cursor_id)?;
+            let index = match (found.at, found.intact && st.rewind) {
+                (Some(i), true) => i,
+                _ => return Err((-32602, "that cursor cannot be rewound to".to_string()).into()),
+            };
+            cancel(out, &live);
+            let mut agent = live.agent.lock().await;
+            agent.rewind_conversation(index).await.map_err(|e| (-32602, format!("{e:#}")))?;
+            drop(agent);
+            st.cursors_sent.lock().unwrap().clear();
+            out.notify(&sid, json!({"sessionUpdate": "session_rewound", "cursorId": cursor_id}));
+            Ok(json!({}))
+        }
         "session/delete" => {
             let session = Session::open(&server.home, &sid).map_err(|e| no_session(&sid, &format!("{e:#}")))?;
             close(server, &sid).await;
@@ -761,6 +886,7 @@ pub async fn handle(method: &str, params: Value, server: &Server) -> Reply {
             let session = Session::open(&server.home, &sid).map_err(|e| no_session(&sid, &format!("{e:#}")))?;
             session.set_title(&title).map_err(internal)?;
             if let Some(st) = server.sessions.lock().unwrap().get(&sid).and_then(|l| l.v2.clone()) {
+                st.titled.store(true, Ordering::SeqCst);
                 st.send(out, &sid, json!({"sessionUpdate": "session_info_update", "title": title}));
             }
             Ok(json!({"title": title}))

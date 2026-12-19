@@ -1220,6 +1220,12 @@ impl Schema {
         Self(serde_json::from_str(include_str!("acp-v2-schema.json")).unwrap())
     }
 
+    /// The draft (unstable) v2 schema of the same repository (schema/v2/schema.unstable.json at 32be409,
+    /// 2026-12-16): cursors, fork and rewind.
+    fn load_unstable() -> Self {
+        Self(serde_json::from_str(include_str!("acp-v2-unstable-schema.json")).unwrap())
+    }
+
     fn check(&self, def: &str, v: &Value, what: &str) {
         let mut s = self.0.clone();
         let o = s.as_object_mut().unwrap();
@@ -1396,6 +1402,7 @@ fn an_editor_speaks_acp_2_with_prima() {
 
     let mut c = Acp2::start(&home, &["--mode", "ask"]);
     schema.check("InitializeResponse", &c.acp.seen[0]["result"], "initialize");
+    assert_eq!(c.acp.seen[0]["result"]["_meta"]["steering"]["supported"], true);
     let new = c.call("session/new", json!({"cwd": work}));
     let sid = new["result"]["sessionId"].as_str().unwrap().to_string();
     let config = &new["result"]["configOptions"];
@@ -1417,6 +1424,7 @@ fn an_editor_speaks_acp_2_with_prima() {
     assert!(ups.iter().any(|u| u["sessionUpdate"] == "tool_call_update" && u["toolCallId"] == "c1" && u["status"] == "completed"));
     assert!(ups.iter().any(|u| u["sessionUpdate"] == "usage_update"));
     assert!(!ups.iter().any(|u| u["sessionUpdate"] == "tool_call"), "v1's tool_call is gone in v2");
+    assert!(ups.iter().any(|u| u["sessionUpdate"] == "session_info_update" && u["title"] == "write a.txt"), "titled by its first message");
 
     // A retry with the same key is the same message, not a second one.
     let requests_before = seen_requests.lock().unwrap().len();
@@ -1455,7 +1463,10 @@ fn an_editor_speaks_acp_2_with_prima() {
     assert!(r["result"]["configOptions"].as_array().unwrap().iter().any(|o| o["configId"] == "mode" && o["currentValue"] == "auto"), "{r}");
     let r = c.call("session/set_title", json!({"sessionId": sid, "title": "acp two"}));
     assert_eq!(r["result"]["title"], "acp two");
-    let list = c.call("session/list", json!({"cwd": work}));
+    // The folder named through a symlink is the same folder.
+    let link = work.parent().unwrap().join("work-link");
+    std::os::unix::fs::symlink(&work, &link).unwrap();
+    let list = c.call("session/list", json!({"cwd": link}));
     let entry = list["result"]["sessions"].as_array().unwrap().iter().find(|s| s["sessionId"] == sid.as_str()).cloned().unwrap();
     assert_eq!(entry["title"], "acp two");
     assert!(entry["updatedAt"].as_str().unwrap().ends_with('Z'));
@@ -1873,4 +1884,73 @@ fn an_acp_client_supplies_mcp_servers_kept_in_memory_only() {
     let ledger = std::fs::read_to_string(home.join("sessions").join(&sid).join("state/ledger.jsonl")).unwrap();
     assert!(ledger.contains("client_mcp") && ledger.contains(&format!("runs {python}")), "{ledger}");
     Schema::load().check_all(&c.acp.seen, &c.calls);
+}
+
+#[test]
+fn acp_2_cursors_fork_and_rewind() {
+    if !prima_core::sandbox::available() {
+        return eprintln!("no sandbox on this system; skipped");
+    }
+    let (port, seen) = serve(|body, _| {
+        let last = body["messages"].as_array().unwrap().last().unwrap()["content"].to_string();
+        let said = ["first", "second", "third", "in the fork"].into_iter().rev().find(|w| last.contains(w)).unwrap_or("?");
+        sse(&[json!({"type": "text", "text": format!("reply to {said}")})], "end_turn")
+    });
+    let (_root, home, work) = setup(port);
+    let other = work.parent().unwrap().join("worktree");
+    std::fs::create_dir_all(&other).unwrap();
+    let schema = Schema::load_unstable();
+    let start = |home: &std::path::Path| {
+        let mut c = Acp2 { acp: Acp::start(home, &[]), calls: Default::default(), next: 0 };
+        c.call("initialize", json!({"protocolVersion": 2, "info": {"name": "t", "version": "1"}, "capabilities": {"session": {"rewind": {}}}}));
+        c
+    };
+    let mut c = start(&home);
+    assert!(c.acp.seen[0]["result"]["capabilities"]["session"]["fork"].is_object());
+    let sid = c.call("session/new", json!({"cwd": work}))["result"]["sessionId"].as_str().unwrap().to_string();
+    let mut ids = Vec::new();
+    for t in ["first", "second"] {
+        let at = c.mark();
+        ids.push(c.call("session/prompt", json!({"sessionId": sid, "prompt": [{"type": "text", "text": t}]}))["result"]["messageId"].as_str().unwrap().to_string());
+        c.idle_since(at);
+    }
+    let cursors: std::collections::HashMap<String, Value> = c.updates(&sid).into_iter().filter(|u| u["sessionUpdate"] == "cursor_update")
+        .map(|u| (u["cursorId"].as_str().unwrap().to_string(), u)).collect();
+    assert_eq!(cursors["m0"]["anchor"], json!({"type": "user_message", "messageId": ids[0], "position": "before"}));
+    assert_eq!(cursors["m1"]["anchor"]["messageId"], ids[1].as_str(), "the id the prompt was answered with");
+    assert_eq!(cursors["m1"]["capabilities"], json!({"fork": {}, "rewind": {}}));
+    let replies: Vec<String> = c.updates(&sid).into_iter().filter(|u| u["sessionUpdate"] == "agent_message_chunk").map(|u| u["messageId"].as_str().unwrap().to_string()).collect();
+    assert!(replies.contains(&cursors["a0"]["anchor"]["messageId"].as_str().unwrap().to_string()), "after the first reply, by its id");
+    assert_eq!(cursors["a1"]["capabilities"], json!({"fork": {}}), "after the last reply: nothing to rewind");
+
+    // A whole copy in another folder: replayed in full, here and from another process, and told where it is.
+    let r = c.call("session/fork", json!({"sessionId": sid, "cwd": other}));
+    let whole = r["result"]["sessionId"].as_str().unwrap_or_else(|| panic!("{r}")).to_string();
+    assert_ne!(whole, sid);
+    // At a cursor: only what came before the second message.
+    let part = c.call("session/fork", json!({"sessionId": sid, "cwd": work, "cursorId": "m1"}))["result"]["sessionId"].as_str().unwrap().to_string();
+    let texts = |c: &Acp2, s: &str| c.updates(s).into_iter().filter(|u| u["sessionUpdate"] == "user_message").map(|u| u["content"][0]["text"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    c.call("session/resume", json!({"sessionId": part, "cwd": work, "replayFrom": {"type": "start"}}));
+    assert_eq!(texts(&c, &part), ["first"]);
+
+    // Rewound to before the second message: said before the answer, and gone from a replay.
+    let r = c.send("session/rewind", json!({"sessionId": sid, "cursorId": "m1"}));
+    let rewound = c.acp.until(|v| v["params"]["update"]["sessionUpdate"] == "session_rewound");
+    let answer = c.answer(r);
+    assert_eq!(answer["result"], json!({}), "{answer}");
+    assert!(c.acp.seen.iter().position(|v| *v == rewound) < c.acp.seen.iter().position(|v| *v == answer));
+    schema.check_all(&c.acp.seen, &c.calls);
+    drop(c);
+
+    let mut c = start(&home);
+    c.call("session/resume", json!({"sessionId": whole, "cwd": other, "replayFrom": {"type": "start"}}));
+    assert_eq!(texts(&c, &whole), ["first", "second"], "the copy replays in full in its own folder");
+    let at = c.mark();
+    c.call("session/prompt", json!({"sessionId": whole, "prompt": [{"type": "text", "text": "in the fork"}]}));
+    c.idle_since(at);
+    let last = seen.lock().unwrap().last().unwrap().body["messages"].to_string();
+    assert!(last.contains("is a copy of another, and works in") && last.contains("worktree"), "the model is told the folder changed: {last}");
+    c.call("session/resume", json!({"sessionId": sid, "cwd": work, "replayFrom": {"type": "start"}}));
+    assert_eq!(texts(&c, &sid), ["first"], "the rewind holds");
+    schema.check_all(&c.acp.seen, &c.calls);
 }

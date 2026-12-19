@@ -932,3 +932,24 @@ async fn the_persons_shell_setup_runs_before_each_command_and_the_model_is_told(
     let ledger = std::fs::read_to_string(a.session.ledger_path()).unwrap();
     assert!(ledger.contains("grep -r x .") && !ledger.contains("shell.sh"), "{ledger}");
 }
+
+#[tokio::test]
+async fn a_session_resumed_in_another_folder_tells_the_model() {
+    let e = env();
+    let steps = vec![fake::text("one")];
+    let (mut a, _) = agent(&e, Config::default(), steps, AllowAll);
+    a.submit("first", &CancellationToken::new()).await.unwrap();
+    let elsewhere = e.work.parent().unwrap().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let session = Session::open(&e.home, &a.session.id).unwrap();
+    let mut b = Agent::new(
+        Config::default(), e.home.clone(), session, elsewhere.clone(),
+        Scripted::new(vec![check(|body| {
+            let s = body["messages"].to_string();
+            assert!(s.contains("now works in") && s.contains("elsewhere"), "{s}");
+        }, fake::text("two"))]),
+        AllowAll, Arc::new(Nobody), Arc::new(|_| {}),
+    )
+    .unwrap();
+    b.submit("second", &CancellationToken::new()).await.unwrap();
+}
