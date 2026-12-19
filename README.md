@@ -46,6 +46,7 @@ target/release/prima config                # where things are, and the settings 
 | Ctrl-G | write the message in `$VISUAL` or `$EDITOR` |
 | Esc, Ctrl-C | stop the turn (or a running `!` command); Ctrl-C when idle clears the input, then quits |
 | Ctrl-X | stop the command the model is running; the turn goes on, and the model is told |
+| Alt-← / Alt-→ | the previous or next session in this folder (in the order they were made) |
 | Esc Esc | clear the input (↑ brings it back); on an empty input, rewind to before one of your messages |
 | Ctrl-F | find words in the conversation: Enter or `n` older, `N` newer, Esc closes |
 | Alt-↑, Alt-↓ (Ctrl-↑, Ctrl-↓) | go to your previous or next message in the conversation |
@@ -335,7 +336,7 @@ same way. `[subagents] sleep_after_s` sets the wait (0: never). At most 16 are a
 room, the one that has waited longest falls asleep early.
 
 In the terminal, the session's subagents show under the input, one line each: what it is doing, its state and
-what it has spent; asleep ones leave the panel. `/agents` lists them all (Enter writes to one, Ctrl-P pauses or resumes, Ctrl-K stops), and
+what it has spent; asleep ones leave the panel. `/agents` lists them all (Enter writes to one, Ctrl-O shows its own conversation as it goes, read-only, Ctrl-P pauses or resumes, Ctrl-K stops), and
 `/agent a1 MESSAGE` gives one more to do as your words (`/agent a1 pause|resume|stop`). While one works, `/undo`,
 `/rewind`, `/new`, `/fork` and `/resume` wait: they would change the folder under it, or end it. A subagent's
 session is kept: after prima restarts, sending it a message wakes it again.

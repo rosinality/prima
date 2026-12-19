@@ -22,6 +22,14 @@ pub enum Item {
     Changes { files: Vec<(String, String)>, patch: String },
 }
 
+/// A subagent's conversation on view: its id, its session (none until its process opened one) and what it shows.
+#[derive(Debug, Clone)]
+pub struct Peek {
+    pub id: String,
+    pub session: Option<String>,
+    pub items: Vec<Item>,
+}
+
 /// The end of a running command's output, as it is written: whole lines kept (the last few), the line being
 /// written, and bytes of a character not yet complete. A carriage return starts the line again (progress bars).
 #[derive(Debug, Default, Clone)]
@@ -279,6 +287,10 @@ pub enum Action {
     Interrupt,
     /// Ctrl-X: stop the command that is running; the turn goes on.
     CancelCommand,
+    /// Show subagent *id*'s own conversation (from the agents list).
+    Peek(String),
+    /// Alt-←/→: the previous or next session in this folder.
+    Cycle(i32),
     SetMode(Mode),
     Op(Op),
     /// Run a command in the person's own shell; share its output with the next message.
@@ -323,6 +335,8 @@ pub struct App {
     pub extra: Vec<(String, String)>,
     /// Tool calls whose output is shown; the rest show a one-line summary.
     pub expanded: std::collections::HashSet<usize>,
+    /// A subagent's own conversation, shown read-only in place of this one (Esc closes it).
+    pub peek: Option<Peek>,
     /// Output of the commands running now, by tool call id.
     pub live: std::collections::HashMap<String, LiveOut>,
     /// What the context holds, and the model's window when known.
@@ -400,6 +414,7 @@ impl App {
             expanded: Default::default(),
             live: Default::default(),
             usage: None,
+            peek: None,
             body_top: 0,
             row_owner: Vec::new(),
             user_bg: ratatui::style::Color::Indexed(236),
@@ -592,6 +607,12 @@ impl App {
 
     pub fn key(&mut self, k: KeyEvent) -> Action {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        // A subagent on view: Esc goes back to this conversation (an approval still comes first).
+        if self.peek.is_some() && self.approval.is_none() && k.code == KeyCode::Esc {
+            self.peek = None;
+            self.scroll = 0;
+            return Action::None;
+        }
         if let Some(a) = self.approval.take() {
             match k.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') => {
@@ -687,6 +708,11 @@ impl App {
                 let id = row.id.clone();
                 self.picker = None;
                 return Action::Op(Op::Agent { id, action: action.into(), text: String::new() });
+            }
+            KeyCode::Char('o') if ctrl && p.kind == PickKind::Agents && n > 0 => {
+                let id = p.rows[p.selected.min(n - 1)].id.clone();
+                self.picker = None;
+                return Action::Peek(id);
             }
             KeyCode::Char('k') if ctrl && p.kind == PickKind::Agents && n > 0 => {
                 let id = p.rows[p.selected.min(n - 1)].id.clone();
@@ -889,6 +915,8 @@ impl App {
                 Action::Quit
             }
             KeyCode::Char('d') if ctrl && !self.busy && self.input.is_empty() => Action::Quit,
+            KeyCode::Left if k.modifiers.contains(KeyModifiers::ALT) && !self.busy => Action::Cycle(-1),
+            KeyCode::Right if k.modifiers.contains(KeyModifiers::ALT) && !self.busy => Action::Cycle(1),
             KeyCode::Char('x') if ctrl && self.busy && self.command_running() => Action::CancelCommand,
             KeyCode::Esc if self.busy || self.shell_running => Action::Interrupt,
             KeyCode::Esc => {
@@ -1495,6 +1523,21 @@ mod tests {
         l.push(b"\na\nb\nc\nd\n");
         assert_eq!(l.tail(), ["a", "b", "c", "d"], "the last few lines only");
         assert_eq!(strip_escapes("\x1b]0;title\x07x\x1b[1;31my"), "xy");
+    }
+
+    #[test]
+    fn a_subagent_opens_from_the_list_and_esc_comes_back() {
+        let mut a = App::new("m", Mode::Auto, "s");
+        a.picker = Some(Picker::new(PickKind::Agents, vec![PickRow { id: "a1".into(), name: "task".into(), detail: "working".into(), enabled: true }]));
+        assert_eq!(a.key(ctrl('o')), Action::Peek("a1".into()));
+        a.peek = Some(Peek { id: "a1".into(), session: None, items: vec![] });
+        a.busy = true;
+        assert_eq!(a.key(key(KeyCode::Esc)), Action::None, "Esc closes the view, not the turn");
+        assert!(a.peek.is_none());
+        assert_eq!(a.key(key(KeyCode::Esc)), Action::Interrupt);
+        a.busy = false;
+        assert_eq!(a.key(KeyEvent::new(KeyCode::Left, KeyModifiers::ALT)), Action::Cycle(-1));
+        assert_eq!(a.key(KeyEvent::new(KeyCode::Right, KeyModifiers::ALT)), Action::Cycle(1));
     }
 
     #[test]

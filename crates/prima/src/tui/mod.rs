@@ -7,7 +7,7 @@ mod osc;
 mod view;
 mod wrap;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -348,6 +348,16 @@ pub async fn run(base: Config, cfg: Config, spec: Spec, home: PathBuf, session: 
                     match app.key(k) {
                         Action::None => {}
                         Action::Quit => break,
+                        Action::Peek(id) => {
+                            let session = app.subagents.iter().find(|a| a.id == id).and_then(|a| a.session.clone());
+                            let items = peek_items(&home, session.as_deref());
+                            app.scroll = 0;
+                            app.peek = Some(app::Peek { id, session, items });
+                        }
+                        Action::Cycle(step) => match neighbour(&home, &cwd, &app.session, step) {
+                            Some(id) => { let _ = agent_tx.send(ToAgent::Op(app::Op::Open(id))); }
+                            None => app.items.push(Item::Notice("no other session in this folder".into())),
+                        },
                         Action::CancelCommand => {
                             let running = call.lock().unwrap().lock().unwrap().clone();
                             if let Some((_, token)) = running {
@@ -587,7 +597,18 @@ pub async fn run(base: Config, cfg: Config, spec: Spec, home: PathBuf, session: 
                     if app.approval.is_some() { app.approvals.push_back(a) } else { app.approval = Some(a) }
                 }
             },
-            _ = tick.tick() => app.spinner = app.spinner.wrapping_add(1),
+            _ = tick.tick() => {
+                app.spinner = app.spinner.wrapping_add(1);
+                // A subagent on view is read again about once a second, as it works.
+                if app.spinner.is_multiple_of(8)
+                    && let Some(p) = &mut app.peek
+                {
+                    if p.session.is_none() {
+                        p.session = app.subagents.iter().find(|a| a.id == p.id).and_then(|a| a.session.clone());
+                    }
+                    p.items = peek_items(&home, p.session.as_deref());
+                }
+            }
         }
         // The terminal's view of prima: waiting on the person, working, or how the last turn ended.
         if let Some(a) = &app.approval {
@@ -1126,14 +1147,17 @@ pub fn extra_commands(home: &std::path::Path, cwd: &std::path::Path) -> Vec<(Str
 }
 
 /// Show an earlier conversation when a session is continued.
-fn restore_history(app: &mut App, shown: &[prima_core::api::Shown]) {
+/// An earlier conversation as the interface's items: the person's messages (not the harness's), replies, commands
+/// with how they went, notes.
+fn shown_items(shown: &[prima_core::api::Shown]) -> Vec<Item> {
     use prima_core::api::Shown;
-    for s in shown {
-        match s {
-            Shown::User(t) if !t.starts_with("<context>") && !t.starts_with("[harness]") => app.items.push(Item::User(t.clone())),
-            Shown::User(_) => {}
-            Shown::Assistant(t) => app.items.push(Item::Assistant(t.clone())),
-            Shown::Call { id, input, ran, how, result } => app.items.push(Item::Tool {
+    shown
+        .iter()
+        .filter_map(|s| match s {
+            Shown::User(t) if !t.starts_with("<context>") && !t.starts_with("[harness]") => Some(Item::User(t.clone())),
+            Shown::User(_) => None,
+            Shown::Assistant(t) => Some(Item::Assistant(t.clone())),
+            Shown::Call { id, input, ran, how, result } => Some(Item::Tool {
                 id: id.clone(),
                 command: input["command"].as_str().unwrap_or_default().into(),
                 escalate: input["escalate"].as_bool().unwrap_or(false),
@@ -1142,16 +1166,70 @@ fn restore_history(app: &mut App, shown: &[prima_core::api::Shown]) {
                 result: Some(result.as_ref().map(|r| r.0.clone()).unwrap_or_default()),
                 ok: *ran != Some(false) && result.as_ref().is_none_or(|r| r.1),
             }),
-            Shown::Note(t) => app.items.push(Item::Notice(t.clone())),
-        }
-    }
+            Shown::Note(t) => Some(Item::Notice(t.clone())),
+        })
+        .collect()
+}
+
+fn restore_history(app: &mut App, shown: &[prima_core::api::Shown]) {
+    app.items.extend(shown_items(shown));
     if !app.items.is_empty() {
         app.items.push(Item::Notice("continued session".into()));
     }
 }
 
+/// A subagent's conversation, from its own journal (it may be working, finished or asleep).
+fn peek_items(home: &Path, session: Option<&str>) -> Vec<Item> {
+    match session.and_then(|s| Session::open(home, s).ok()) {
+        Some(s) => {
+            let items = shown_items(&prima_core::journal::Journal::new(&s.state_dir()).shown());
+            if items.is_empty() { vec![Item::Notice("nothing yet".into())] } else { items }
+        }
+        None => vec![Item::Notice("it has not started yet".into())],
+    }
+}
+
+/// The session *step* places from the current one among this folder's, oldest first (wrapping); none when there
+/// is no other.
+fn neighbour(home: &Path, cwd: &Path, current: &str, step: i32) -> Option<String> {
+    let mut ids: Vec<String> = Session::list(home, Some(cwd)).into_iter().map(|i| i.session.id).collect();
+    ids.sort();
+    if ids.len() < 2 && ids.iter().any(|i| i == current) {
+        return None;
+    }
+    let n = ids.len() as i32;
+    let at = match ids.iter().position(|i| i == current) {
+        Some(p) => p as i32 + step,
+        // A session not in the list yet (nothing said in it): Alt-← goes to the newest.
+        None => if step < 0 { n - 1 } else { 0 },
+    };
+    ids.get(at.rem_euclid(n.max(1)) as usize).cloned()
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn sessions_cycle_in_the_order_they_were_made() {
+        let d = tempfile::tempdir().unwrap();
+        let (home, work) = (d.path().join("home"), d.path().join("work"));
+        std::fs::create_dir_all(&work).unwrap();
+        let work = work.canonicalize().unwrap();
+        let mut ids = Vec::new();
+        for n in 0..3 {
+            let s = Session::create(&home).unwrap();
+            s.set_workdir(&work).unwrap();
+            std::fs::write(s.ledger_path(), format!("{{\"ts\":1,\"kind\":\"user\",\"text\":\"m{n}\"}}\n")).unwrap();
+            std::fs::write(s.transcript_path(), "{\"messages\":[]}").unwrap();
+            ids.push(s.id.clone());
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+        }
+        ids.sort();
+        assert_eq!(neighbour(&home, &work, &ids[1], 1).as_deref(), Some(ids[2].as_str()));
+        assert_eq!(neighbour(&home, &work, &ids[2], 1).as_deref(), Some(ids[0].as_str()), "wraps");
+        assert_eq!(neighbour(&home, &work, &ids[0], -1).as_deref(), Some(ids[2].as_str()));
+        assert_eq!(neighbour(&home, &work, "not-listed", -1).as_deref(), Some(ids[2].as_str()), "a new one goes to the newest");
+    }
     use super::*;
     use ratatui::style::Color;
 

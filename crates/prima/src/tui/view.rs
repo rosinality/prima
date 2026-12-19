@@ -50,11 +50,23 @@ fn assistant(app: &App, index: usize, text: &str, width: usize) -> Vec<Line<'sta
 /// The conversation's lines, the tool call each belongs to, and the line where each of the person's messages
 /// starts.
 pub fn conversation(app: &App, width: usize) -> (Vec<Line<'static>>, Vec<Option<usize>>, Vec<usize>) {
+    match &app.peek {
+        // A subagent's own conversation, keyed apart from this one's (renders cached, outputs opened).
+        Some(p) => conversation_of(app, &p.items, PEEK_KEYS, width),
+        None => conversation_of(app, &app.items, 0, width),
+    }
+}
+
+/// Where a subagent's items are keyed, so that they never meet this conversation's.
+pub const PEEK_KEYS: usize = 1 << 40;
+
+fn conversation_of(app: &App, items: &[Item], base: usize, width: usize) -> (Vec<Line<'static>>, Vec<Option<usize>>, Vec<usize>) {
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut owners: Vec<Option<usize>> = Vec::new();
     let mut starts: Vec<usize> = Vec::new();
     let dim = Style::default().fg(Color::DarkGray);
-    for (index, item) in app.items.iter().enumerate() {
+    for (index, item) in items.iter().enumerate() {
+        let index = base + index;
         let owner = matches!(item, Item::Tool { .. } | Item::Changes { .. }).then_some(index);
         match item {
             Item::User(t) => {
@@ -248,6 +260,21 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         f.render_widget(Paragraph::new(rows), agents);
     }
 
+    // A subagent on view: its own conversation, under a line saying whose it is.
+    let body = match &app.peek {
+        Some(p) => {
+            let [head, rest] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(body);
+            f.render_widget(
+                Paragraph::new(Line::styled(
+                    format!(" subagent {}: its own conversation (read-only) · Esc goes back ", p.id),
+                    Style::default().fg(Color::Black).bg(Color::Cyan),
+                )),
+                head,
+            );
+            rest
+        }
+        None => body,
+    };
     let (mut lines, owners, starts) = conversation(app, body.width as usize);
     let height = body.height as usize;
     // Hold a scrolled-up view in place while output arrives below it.
@@ -698,6 +725,19 @@ mod tests {
         assert!(screen.contains("│ test a ... ok"), "{screen}");
         assert!(screen.contains("2 files changed: +new.rs, lib.rs"), "{screen}");
         assert!(screen.contains("75%") && screen.contains("^X stops the command"), "{screen}");
+    }
+
+    #[test]
+    fn a_subagent_on_view_replaces_the_conversation() {
+        let mut app = App::new("m", Mode::Auto, "s");
+        app.items.push(Item::User("parent's own message".into()));
+        app.peek = Some(super::super::app::Peek { id: "a1".into(), session: Some("x".into()), items: vec![Item::Assistant("the child's reply".into())] });
+        let mut t = Terminal::new(TestBackend::new(100, 16)).unwrap();
+        t.draw(|f| draw(f, &mut app)).unwrap();
+        let buf = t.backend().buffer().clone();
+        let screen: String = (0..16).map(|y| (0..100).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>() + "\n").collect();
+        assert!(screen.contains("subagent a1: its own conversation") && screen.contains("the child's reply"), "{screen}");
+        assert!(!screen.contains("parent's own message"));
     }
 
     #[test]
