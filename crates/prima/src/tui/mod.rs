@@ -3,6 +3,7 @@
 
 mod app;
 mod markdown;
+mod osc;
 mod view;
 mod wrap;
 
@@ -72,10 +73,10 @@ struct TermGuard(bool);
 
 impl TermGuard {
     /// Take the terminal; with *probe*, also read its background colour (first, while nothing else is reading).
-    fn enter(probe: bool, mouse: bool) -> Result<(ratatui::DefaultTerminal, Self, Option<Rgb>)> {
+    fn enter(probe: bool, mouse: bool) -> Result<(ratatui::DefaultTerminal, Self, (Option<Rgb>, bool))> {
         use crossterm::event::{EnableBracketedPaste, EnableMouseCapture, KeyboardEnhancementFlags, PushKeyboardEnhancementFlags};
         let terminal = ratatui::init();
-        let bg = if probe { terminal_background() } else { None };
+        let bg = if probe { terminal_background() } else { (None, false) };
         let mut guard = TermGuard(false);
         // Terminals that speak the kitty keyboard protocol tell Shift+Enter from Enter; elsewhere Alt+Enter and
         // Ctrl-J still insert a newline. The mouse is captured for wheel scrolling; pastes come whole.
@@ -274,7 +275,12 @@ pub async fn run(base: Config, cfg: Config, spec: Spec, home: PathBuf, session: 
         }
     });
 
-    let (mut terminal, mut guard, bg) = TermGuard::enter(true, app.mouse)?;
+    let (mut terminal, mut guard, (bg, status_protocol)) = TermGuard::enter(true, app.mouse)?;
+    // What the terminal is told about prima: its state, and how to bring this session back.
+    let mut status = osc::Status::new(status_protocol);
+    let mut resume = osc::Resume::from_env();
+    resume.session(&app.session, &cwd);
+    let (mut doing, mut ended): (String, Option<(Status, String)>) = (String::new(), None);
     let truecolor = std::env::var("COLORTERM").is_ok_and(|v| v == "truecolor" || v == "24bit");
     app.user_bg = shade(themed(bg, &theme), truecolor);
     let mut keys = EventStream::new();
@@ -480,6 +486,11 @@ pub async fn run(base: Config, cfg: Config, spec: Spec, home: PathBuf, session: 
             }
             Some(msg) = ui_rx.recv() => match msg {
                 ToUi::Agent(e) => {
+                    match &e {
+                        Event::ToolStart { command, .. } => doing = format!("$ {}", command.lines().next().unwrap_or_default()),
+                        Event::TurnEnd { status, reply } => ended = Some((*status, reply.lines().next().unwrap_or_default().to_string())),
+                        _ => {}
+                    }
                     let ended = match &e {
                         Event::TurnEnd { status, .. } => Some(*status),
                         _ => None,
@@ -553,6 +564,8 @@ pub async fn run(base: Config, cfg: Config, spec: Spec, home: PathBuf, session: 
                         app.sent = sent_before(&s);
                     }
                     list_files_later(&ui_tx, &home, &workdir, &id);
+                    resume.session(&id, &workdir);
+                    ended = None;
                     cwd = workdir;
                 }
                 ToUi::Approve { command, why, reply } => {
@@ -562,6 +575,19 @@ pub async fn run(base: Config, cfg: Config, spec: Spec, home: PathBuf, session: 
                 }
             },
             _ = tick.tick() => app.spinner = app.spinner.wrapping_add(1),
+        }
+        // The terminal's view of prima: waiting on the person, working, or how the last turn ended.
+        if let Some(a) = &app.approval {
+            status.set("blocked", Some("permission"), &format!("run outside the sandbox: {}", a.command.lines().next().unwrap_or_default()));
+        } else if app.busy {
+            status.set("working", None, if doing.is_empty() { "thinking" } else { &doing });
+        } else {
+            doing.clear();
+            match &ended {
+                Some((Status::Done, reply)) => status.set("done", None, reply),
+                Some((Status::Error | Status::ContextFull | Status::MaxCost | Status::MaxTurns | Status::Refused, reply)) => status.set("error", None, reply),
+                _ => status.set("idle", None, ""),
+            }
         }
         if let Some(away) = away {
             // The terminal goes to the editor (or the shell) and comes back as it was.
@@ -594,6 +620,9 @@ pub async fn run(base: Config, cfg: Config, spec: Spec, home: PathBuf, session: 
         }
     }
     cancel.lock().unwrap().cancel();
+    // Ended as asked: the pane should not bring prima back.
+    status.set("idle", None, "");
+    resume.clear();
     drop(terminal);
     drop(guard);
     Ok(())
@@ -935,12 +964,14 @@ fn export_html(app: &App) -> String {
 
 /// The terminal's background colour, asked with OSC 11. A device-attributes query goes after it: every terminal
 /// answers that one, so its reply ends the wait at once on terminals that ignore OSC 11.
-fn terminal_background() -> Option<(u8, u8, u8)> {
+fn terminal_background() -> (Option<(u8, u8, u8)>, bool) {
     use std::io::Write;
     use std::time::Instant;
     let mut out = std::io::stdout();
-    out.write_all(b"\x1b]11;?\x1b\\\x1b[c").ok()?;
-    out.flush().ok()?;
+    // The Program Status query too: a terminal that takes the protocol answers it, before the device attributes.
+    if out.write_all(osc::QUERY_7501).and_then(|_| out.write_all(b"\x1b]11;?\x1b\\\x1b[c")).and_then(|_| out.flush()).is_err() {
+        return (None, false);
+    }
     let mut deadline = Instant::now() + Duration::from_millis(1000);
     let mut buf = Vec::new();
     loop {
@@ -965,7 +996,7 @@ fn terminal_background() -> Option<(u8, u8, u8)> {
             deadline = deadline.min(Instant::now() + Duration::from_millis(200));
         }
     }
-    parse_osc11(&String::from_utf8_lossy(&buf))
+    (parse_osc11(&String::from_utf8_lossy(&buf)), osc::answered_7501(&buf))
 }
 
 fn is_reply_start(k: &crossterm::event::KeyEvent) -> bool {

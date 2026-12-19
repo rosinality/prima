@@ -511,6 +511,17 @@ request must carry the random token in the printed address, and requests naming 
 site's page are refused. The page loads nothing from elsewhere and shows the model's and commands' output as text,
 never as HTML.
 
+## Telling the terminal
+
+In a terminal that takes them (artty; Rex), the interface says what it is doing and how to come back:
+
+- OSC 7501 (Program Status Protocol): idle, working (with the command it runs), blocked on your decision (a
+  command outside the sandbox), done (with the reply's first line) or error, as `app=prima`. Sent only to a
+  terminal that answered the protocol's query at start, and only on a change.
+- OSC 7577 (Program Resume Protocol): when the terminal gives the pane an `OSC7577_TOKEN`, a record signed with it
+  saying how to bring the session back (`prima --resume ID`, in its folder), again when you switch sessions, and
+  withdrawn when you quit.
+
 ## Your shell setup
 
 `~/.prima/shell.sh`, if you write one, is sourced before every command the model runs, in the sandbox and out of

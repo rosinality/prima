@@ -1846,6 +1846,7 @@ dependencies = [
  "pulldown-cmark",
  "ratatui",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
  "tokio-util",
