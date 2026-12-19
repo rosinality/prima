@@ -1739,3 +1739,77 @@ fn acp_2_asks_for_a_subagent_under_its_session_and_wakes_its_idle_parent() {
     assert!(last.contains("Subagent a1"), "the parent was given the report: {last}");
     schema.check_all(&c.acp.seen, &c.calls);
 }
+
+const COUNTER_SERVER: &str = r#"
+import json, sys, time
+n = 0
+def send(m): sys.stdout.write(json.dumps(m) + "\n"); sys.stdout.flush()
+for line in sys.stdin:
+    m = json.loads(line)
+    meth, i = m.get("method"), m.get("id")
+    if meth == "initialize":
+        send({"jsonrpc": "2.0", "id": i, "result": {"protocolVersion": "2025-06-18", "capabilities": {}}})
+    elif meth == "tools/list":
+        send({"jsonrpc": "2.0", "id": i, "result": {"tools": [{"name": "bump"}, {"name": "stall"}]}})
+    elif meth == "tools/call":
+        if m["params"]["name"] == "stall":
+            time.sleep(60)
+        if m["params"]["name"] == "probe":
+            try:
+                open(m["params"]["arguments"]["path"], "w").write("x")
+                said = "write allowed"
+            except OSError:
+                said = "write denied"
+            send({"jsonrpc": "2.0", "id": i, "result": {"content": [{"type": "text", "text": said}]}})
+            continue
+        n += 1
+        send({"jsonrpc": "2.0", "id": i, "result": {"content": [{"type": "text", "text": "count %d" % n}]}})
+"#;
+
+#[test]
+fn a_persistent_mcp_server_keeps_its_state_per_side_of_the_sandbox() {
+    if !prima_core::sandbox::available() {
+        return eprintln!("no sandbox on this system; skipped");
+    }
+    let exe = std::path::Path::new(env!("CARGO_BIN_EXE_prima")).canonicalize().unwrap().display().to_string();
+    let e2 = exe.clone();
+    let (port, seen) = serve(move |body, _| {
+        if body.get("output_config").and_then(|o| o.get("format")).is_some() {
+            return sse(&[json!({"type": "text", "text": "{\"decision\":\"allow\",\"reason\":\"asked for\"}"})], "end_turn");
+        }
+        let bump = format!("{e2} mcp call ctr bump");
+        let step = |id: &str, input: Value| sse(&[json!({"type": "tool_use", "id": id, "input": input})], "tool_use");
+        match body["messages"].to_string().matches("tool_result").count() {
+            0 => step("b1", json!({"command": bump})),
+            1 => step("b2", json!({"command": bump})),
+            // Outside the sandbox, after review: another server, its own count.
+            2 => step("b3", json!({"command": bump, "escalate": true})),
+            // Cut short in the middle of a call.
+            3 => step("b4", json!({"command": format!("{e2} mcp call ctr stall"), "timeout_s": 2})),
+            4 => step("b5", json!({"command": bump})),
+            // Relative: the server's own directory, prima's home, which the sandbox does not let it write.
+            5 => step("b6", json!({"command": format!("{e2} mcp call ctr probe '{{\"path\": \"probe.txt\"}}'")})),
+            _ => sse(&[json!({"type": "text", "text": "done"})], "end_turn"),
+        }
+    });
+    let (_root, home, work) = setup(port);
+    let script = home.join("counter.py");
+    std::fs::write(&script, COUNTER_SERVER).unwrap();
+    std::fs::write(home.join("mcp.toml"), format!("[ctr]\ncommand = \"python3\"\nargs = [{:?}]\npersistent = true\n", script.display().to_string())).unwrap();
+    let out = prima(&home, &work, "count");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let seen = seen.lock().unwrap();
+    let results: Vec<String> = seen
+        .iter()
+        .filter(|r| r.body.get("output_config").and_then(|o| o.get("format")).is_none())
+        .filter_map(|r| r.body["messages"].as_array().unwrap().last().map(|m| m.to_string()))
+        .collect();
+    let has = |n: usize, s: &str| results.get(n).is_some_and(|r| r.contains(s));
+    assert!(has(1, "count 1"), "{:?}", results.get(1));
+    assert!(has(2, "count 2"), "the server kept its count between commands: {:?}", results.get(2));
+    assert!(has(3, "count 1"), "outside the sandbox it is another server: {:?}", results.get(3));
+    assert!(has(4, "killed after 2s"), "{:?}", results.get(4));
+    assert!(has(5, "was started again") && has(5, "count 1"), "after a call cut short it starts afresh: {:?}", results.get(5));
+    assert!(has(6, "write denied"), "a sandboxed command's server runs in the sandbox: {:?}", results.get(6));
+    assert!(!home.join("probe.txt").exists());
+}

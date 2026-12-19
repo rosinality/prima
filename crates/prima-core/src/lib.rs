@@ -16,6 +16,7 @@ pub mod hooks;
 pub mod journal;
 pub mod ledger;
 pub mod mcp;
+pub mod mcp_pool;
 pub mod meter;
 pub mod openai;
 pub mod provider;

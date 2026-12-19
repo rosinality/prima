@@ -56,6 +56,19 @@ pub struct Server {
     /// sandbox can write: a server started there (`python -m`, `npx`) could run what a sandboxed command left.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    /// Kept running between calls (inside a prima session: prima holds it, see mcp_pool.rs), rather than started
+    /// for each call. `${NAME}` is then read when it starts.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub persistent: bool,
+}
+
+/// How a stdio server is started when the caller decides (prima starting it inside the sandbox): the program and
+/// its arguments, the whole environment, and the directory.
+#[derive(Debug, Clone)]
+pub struct Launch {
+    pub argv: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub cwd: PathBuf,
 }
 
 impl Server {
@@ -91,13 +104,18 @@ pub fn save(home: &Path, servers: &BTreeMap<String, Server>) -> Result<()> {
 
 /// `${NAME}` from the environment; a name that is not set becomes nothing.
 pub fn expand(value: &str) -> String {
+    expand_with(value, &|k| std::env::var(k).ok())
+}
+
+/// `${NAME}` read from *lookup* instead of this process's environment.
+pub fn expand_with(value: &str, lookup: &dyn Fn(&str) -> Option<String>) -> String {
     let mut out = String::new();
     let mut rest = value;
     while let Some(i) = rest.find("${") {
         out.push_str(&rest[..i]);
         match rest[i + 2..].find('}') {
             Some(j) if rest[i + 2..i + 2 + j].chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && j > 0 => {
-                out.push_str(&std::env::var(&rest[i + 2..i + 2 + j]).unwrap_or_default());
+                out.push_str(&lookup(&rest[i + 2..i + 2 + j]).unwrap_or_default());
                 rest = &rest[i + 3 + j..];
             }
             _ => {
@@ -147,21 +165,31 @@ enum Transport {
 }
 
 impl Transport {
-    fn open(spec: &Server) -> Result<Self> {
+    fn open(spec: &Server, launch: Option<&Launch>) -> Result<Self> {
         if let Some(url) = &spec.url {
             let headers = spec.headers.iter().map(|(k, v)| (k.clone(), expand(v))).collect();
             let client = reqwest::Client::builder().timeout(TIMEOUT).build()?;
             return Ok(Transport::Http { client, url: url.clone(), headers, session: None, version: None, inbox: VecDeque::new() });
         }
         let command = spec.command.as_deref().ok_or_else(|| anyhow!("the server has neither a command nor a url"))?;
-        let dir = start_dir(spec, &crate::config::home());
-        if spec.cwd.is_none() {
-            let _ = std::fs::create_dir_all(&dir);
-        }
-        let mut child = tokio::process::Command::new(command)
-            .args(&spec.args)
-            .current_dir(&dir)
-            .envs(spec.env.iter().map(|(k, v)| (k.clone(), expand(v))))
+        let mut cmd = match launch {
+            Some(l) => {
+                let mut c = tokio::process::Command::new(&l.argv[0]);
+                c.args(&l.argv[1..]).current_dir(&l.cwd).env_clear().envs(l.env.iter().cloned());
+                c
+            }
+            None => {
+                let dir = start_dir(spec, &crate::config::home());
+                if spec.cwd.is_none() {
+                    let _ = std::fs::create_dir_all(&dir);
+                }
+                let mut c = tokio::process::Command::new(command);
+                c.args(&spec.args).current_dir(&dir).envs(spec.env.iter().map(|(k, v)| (k.clone(), expand(v))));
+                c
+            }
+        };
+        let mut child = cmd
+            .process_group(0)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -317,7 +345,12 @@ pub struct Client {
 impl Client {
     /// Start (or reach) the server and say hello.
     pub async fn connect(spec: &Server) -> Result<Self> {
-        let mut c = Client { transport: Transport::open(spec)?, n: 0 };
+        Self::connect_with(spec, None).await
+    }
+
+    /// As [`connect`], a stdio server started as *launch* says.
+    pub async fn connect_with(spec: &Server, launch: Option<&Launch>) -> Result<Self> {
+        let mut c = Client { transport: Transport::open(spec, launch)?, n: 0 };
         let hello = c
             .request("initialize", Some(json!({"protocolVersion": PROTOCOL, "capabilities": {}, "clientInfo": {"name": "prima", "version": env!("CARGO_PKG_VERSION")}})))
             .await?;
@@ -380,6 +413,14 @@ impl Client {
         self.request("tools/call", Some(json!({"name": tool, "arguments": arguments}))).await
     }
 
+    /// The server's process (a stdio server), which leads its own process group.
+    pub fn pid(&self) -> Option<u32> {
+        match &self.transport {
+            Transport::Stdio { child, .. } => child.id(),
+            Transport::Http { .. } => None,
+        }
+    }
+
     pub async fn close(self) {
         if let Transport::Stdio { mut child, stdin, .. } = self.transport {
             drop(stdin);
@@ -438,7 +479,7 @@ pub fn tool_lines(tools: &[Value]) -> String {
 
 /// Where a stdio server starts: its `cwd`, else prima's home, never the command's directory (which a sandboxed
 /// command can write, and a server's interpreter would load code from).
-fn start_dir(spec: &Server, home: &Path) -> PathBuf {
+pub fn start_dir(spec: &Server, home: &Path) -> PathBuf {
     spec.cwd.as_deref().map(crate::config::expand).unwrap_or_else(|| home.to_path_buf())
 }
 

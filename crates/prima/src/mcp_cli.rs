@@ -23,6 +23,9 @@ pub enum McpCommand {
         /// An environment variable for the server process, NAME=VALUE; `${VAR}` is read at each call.
         #[arg(long = "env", value_name = "NAME=VALUE")]
         env: Vec<String>,
+        /// Keep it running between calls in a prima session (prima holds it), instead of starting it for each call.
+        #[arg(long)]
+        persistent: bool,
         /// The command that starts the server, after `--`.
         #[arg(last = true)]
         command: Vec<String>,
@@ -65,7 +68,7 @@ fn server(home: &Path, name: &str) -> Result<Server> {
 pub fn run(home: &Path, action: Option<McpCommand>) -> Result<()> {
     let result = match action {
         None => list(home),
-        Some(McpCommand::Add { name, url, headers, env, command }) => add(home, name, url, headers, env, command),
+        Some(McpCommand::Add { name, url, headers, env, persistent, command }) => add(home, name, url, headers, env, persistent, command),
         Some(McpCommand::Remove { name }) => {
             let mut all = mcp::load(home)?;
             if all.remove(&name).is_none() {
@@ -76,6 +79,9 @@ pub fn run(home: &Path, action: Option<McpCommand>) -> Result<()> {
             Ok(())
         }
         Some(McpCommand::Tools { server: name, tool }) => {
+            if let Some(done) = through_prima(serde_json::json!({"op": "mcp", "action": "tools", "server": name, "tool": tool}))? {
+                return done;
+            }
             let spec = server(home, &name)?;
             tokio::runtime::Runtime::new()?.block_on(async {
                 let mut c = Client::connect(&spec).await?;
@@ -109,6 +115,9 @@ pub fn run(home: &Path, action: Option<McpCommand>) -> Result<()> {
             if !args.is_object() {
                 bail!("the arguments must be a JSON object");
             }
+            if let Some(done) = through_prima(serde_json::json!({"op": "mcp", "action": "call", "server": name, "tool": tool, "arguments": args}))? {
+                return done;
+            }
             tokio::runtime::Runtime::new()?.block_on(async {
                 let mut c = Client::connect(&spec).await?;
                 let r = c.call(&tool, args).await;
@@ -133,6 +142,22 @@ pub fn run(home: &Path, action: Option<McpCommand>) -> Result<()> {
     })
 }
 
+/// Inside a command a prima session runs: ask prima, which holds persistent servers and a client's. `None` when it
+/// hands the call back (a server of the person's own that starts per call) or there is no prima to ask.
+fn through_prima(req: Value) -> Result<Option<Result<()>>> {
+    let Some(answer) = prima_core::broker::request(&req) else { return Ok(None) };
+    let a = answer.context("asking prima")?;
+    let reply = a["reply"].as_str().unwrap_or_default();
+    Ok(match a["status"].as_str() {
+        Some("local") => None,
+        Some("done") => {
+            println!("{reply}");
+            Some(if a["isError"] == true { Err(anyhow!("the tool reported an error")) } else { Ok(()) })
+        }
+        _ => Some(Err(anyhow!("{reply}"))),
+    })
+}
+
 fn list(home: &Path) -> Result<()> {
     let all = mcp::load(home)?;
     if all.is_empty() {
@@ -147,7 +172,7 @@ fn list(home: &Path) -> Result<()> {
     Ok(())
 }
 
-fn add(home: &Path, name: String, url: Option<String>, headers: Vec<String>, env: Vec<String>, command: Vec<String>) -> Result<()> {
+fn add(home: &Path, name: String, url: Option<String>, headers: Vec<String>, env: Vec<String>, persistent: bool, command: Vec<String>) -> Result<()> {
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
         bail!("a server's name is letters, digits, - and _");
     }
@@ -162,6 +187,7 @@ fn add(home: &Path, name: String, url: Option<String>, headers: Vec<String>, env
             Server { command: Some(cmd.clone()), args: args.to_vec(), env: pairs(&env, "env")?, ..Default::default() }
         }
     };
+    let spec = Server { persistent, ..spec };
     let mut all = mcp::load(home)?;
     let replaced = all.insert(name.clone(), spec).is_some();
     mcp::save(home, &all)?;

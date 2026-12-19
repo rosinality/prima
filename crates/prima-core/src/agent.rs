@@ -72,6 +72,36 @@ pub enum Status {
 
 pub type EventFn = Arc<dyn Fn(Event) + Send + Sync>;
 
+/// What a command asks of prima on its broker channel: MCP calls (judged by the command's profile) and
+/// subagents.
+struct CommandBroker {
+    profile: Profile,
+    subagents: Option<Arc<crate::subagents::Manager>>,
+    mcp: Arc<crate::mcp_pool::Pool>,
+}
+
+#[async_trait::async_trait]
+impl crate::broker::Broker for CommandBroker {
+    async fn handle(&self, request: Value) -> Value {
+        if request["op"] == "mcp" {
+            return self.mcp.handle(&request, self.profile).await;
+        }
+        match &self.subagents {
+            Some(m) => m.handle(request).await,
+            None => json!({"status": "refused", "reply": "subagents are not available here (the nesting limit is reached)"}),
+        }
+    }
+}
+
+/// Variables kept from every command (and server) besides the usual: a custom key variable, the person's excludes.
+fn secret_envs_of(cfg: &Config) -> Vec<String> {
+    cfg.api_key_env.iter().cloned().chain(cfg.shell_environment_policy.exclude.iter().cloned()).collect()
+}
+
+fn paths_for(session: &Session, workdir: &std::path::Path, home: &std::path::Path) -> Paths {
+    Paths { workdir: workdir.to_path_buf(), context_dir: session.context_dir(), state_dir: session.state_dir(), prima_home: home.to_path_buf() }
+}
+
 /// The command running now (its tool call id) and what cancels it alone.
 pub type RunningCall = Arc<std::sync::Mutex<Option<(String, CancellationToken)>>>;
 
@@ -101,6 +131,8 @@ pub struct Agent<M: Model, R: Reviewer> {
     message_meta: Option<(String, Option<String>)>,
     /// The command running now, and what cancels it alone.
     running_call: RunningCall,
+    /// MCP servers kept running for this session (persistent ones, and an ACP client's).
+    mcp: Arc<crate::mcp_pool::Pool>,
     /// The id of the reply the model is writing: set before each request, read by an editor as the text streams.
     reply_id: Arc<std::sync::Mutex<String>>,
     saved_sha: String,
@@ -178,6 +210,7 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
             journal.append_all(&crate::journal::from_shown(&model.dialect().display(&messages)))?;
         }
         let context_window = cfg.context_window.or_else(|| provider::context_window(&spec.model));
+        let mcp = crate::mcp_pool::Pool::new(home.clone(), paths_for(&session, &workdir, &home), cfg.sandbox.clone(), secret_envs_of(&cfg));
         let mut a = Self {
             meter: Meter::new(meta.totals),
             model_name: spec.model.clone(),
@@ -194,6 +227,7 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
             journal,
             message_meta: None,
             running_call: Default::default(),
+            mcp,
             reply_id: Default::default(),
             saved_sha: String::new(),
             edited_pending: false,
@@ -461,7 +495,12 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
             }
         }
         parts.extend(crate::skills::context_part(&crate::skills::skills(&self.home, &self.workdir)));
-        let servers: Vec<String> = crate::mcp::load(&self.home).map(|m| m.into_keys().collect()).unwrap_or_default();
+        let mut servers: Vec<String> = crate::mcp::load(&self.home).map(|m| m.into_keys().collect()).unwrap_or_default();
+        for s in self.mcp.supplied_names() {
+            if !servers.contains(&s) {
+                servers.push(s);
+            }
+        }
         if !servers.is_empty() {
             let cmd = format!("{} mcp", crate::mcp::own_command());
             parts.push(crate::mcp::note(&servers, &cmd, self.gate.mode != crate::config::Mode::Yolo));
@@ -680,6 +719,11 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
     /// The id of the reply being written, for an interface that shows the text as it streams.
     pub fn reply_id_handle(&self) -> Arc<std::sync::Mutex<String>> {
         self.reply_id.clone()
+    }
+
+    /// The session's MCP pool: where an ACP client's servers are given.
+    pub fn mcp_pool(&self) -> Arc<crate::mcp_pool::Pool> {
+        self.mcp.clone()
     }
 
     /// The command running now and its cancel, for an interface that can stop one command and let the turn go on.
@@ -1090,8 +1134,7 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
                     prima_home: self.home.clone(),
                 };
                 let out = self.session.outputs_dir().join(format!("{:04}-{k}.txt", self.meter.totals.turn));
-                let secret_envs: Vec<String> =
-                    self.cfg.api_key_env.iter().cloned().chain(self.cfg.shell_environment_policy.exclude.iter().cloned()).collect();
+                let secret_envs = secret_envs_of(&self.cfg);
                 let subagents = self.manager();
                 if let Some(m) = &subagents {
                     m.begin_command();
@@ -1106,7 +1149,7 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
                     max_chars: self.cfg.tool_output_max_chars,
                     session_dir: &self.session.dir,
                     secret_envs: &secret_envs,
-                    broker: subagents.map(|s| std::sync::Arc::new(s) as std::sync::Arc<dyn crate::broker::Broker>),
+                    broker: Some(std::sync::Arc::new(CommandBroker { profile, subagents, mcp: self.mcp.clone() })),
                     on_output: Some({
                         let (events, id) = (self.events.clone(), id.clone());
                         std::sync::Arc::new(move |b: &[u8]| events(Event::Output { id: id.clone(), data: b.to_vec() }))

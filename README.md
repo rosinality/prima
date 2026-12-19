@@ -267,7 +267,20 @@ prima mcp call files read_file '{"path": "todo.md"}'
 Servers are kept in `~/.prima/mcp.toml`, which commands cannot write. A server process starts in `~/.prima` (or
 its `cwd`), never in the command's working directory, which the sandbox can write. `${NAME}` in `--env` and `--header` values is
 read from the environment at each call. The first message names the servers and the `tools` and `call` commands;
-no tool schema is in the context until the model lists one. A server is started (or reached) for each call.
+no tool schema is in the context until the model lists one. A server is started (or reached) for each call, unless
+it is persistent:
+
+```sh
+prima mcp add browser --persistent -- npx -y @playwright/mcp      # kept running between calls in a session
+```
+
+A persistent server is started at its first call in a session and kept by prima, so what it holds (an open
+browser, a connection, a login) lasts from one command to the next; `${NAME}` is then read when it starts. Commands
+reach it through prima, not a socket of their own. The sandbox still decides: a command inside the sandbox reaches
+a copy that runs inside it too (no network, no secrets), and a command that ran outside after review reaches
+another, which runs as you; one is never handed to the other. A server idle for five minutes is stopped, and every
+one when the session ends; one whose call was cut short (its command killed) is started again, and the next call
+says so. Calls in one command go one at a time.
 
 Where a call runs is the gate's business, like any command. Inside the sandbox a local server works, without
 network and without secrets; a server that needs either (every `url` server) needs `escalate: true` and is
