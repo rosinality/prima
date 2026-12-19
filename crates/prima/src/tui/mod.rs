@@ -488,7 +488,8 @@ pub async fn run(base: Config, cfg: Config, spec: Spec, home: PathBuf, session: 
                 ToUi::Agent(e) => {
                     match &e {
                         Event::ToolStart { command, .. } => doing = format!("$ {}", command.lines().next().unwrap_or_default()),
-                        Event::TurnEnd { status, reply } => ended = Some((*status, reply.lines().next().unwrap_or_default().to_string())),
+                        // The whole reply: a terminal may hand it on (artty ask); osc.rs fits it to the limit.
+                        Event::TurnEnd { status, reply } => ended = Some((*status, reply.clone())),
                         _ => {}
                     }
                     let ended = match &e {

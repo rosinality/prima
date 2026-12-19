@@ -21,9 +21,21 @@ pub fn answered_7501(replies: &[u8]) -> bool {
     replies.windows(6).any(|w| w == b"]7501;")
 }
 
-/// The text of a field: no control characters, at most *max* characters.
+/// The most a message may hold, in bytes of UTF-8 (the spec's limit; 2732 in base64).
+pub const MSG_BYTES: usize = 2048;
+
+/// The text of a field: no control characters (a line break becomes a space), at most *max* bytes of UTF-8,
+/// ending in "…" when cut.
 fn clean(text: &str, max: usize) -> String {
-    text.chars().map(|c| if c.is_control() { ' ' } else { c }).take(max).collect::<String>().trim().to_string()
+    let text: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect::<String>().trim().to_string();
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max - '…'.len_utf8();
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", text[..end].trim_end())
 }
 
 /// One status, as the terminal gets it.
@@ -32,7 +44,7 @@ pub fn status_sequence(state: &str, kind: Option<&str>, msg: &str) -> String {
     if let Some(k) = kind {
         s.push_str(&format!(":kind={k}"));
     }
-    let msg = clean(msg, 1000);
+    let msg = clean(msg, MSG_BYTES);
     if !msg.is_empty() {
         s.push_str(&format!(":msg={}", B64.encode(msg)));
     }
@@ -142,7 +154,15 @@ mod tests {
         assert!(s.starts_with("\x1b]7501;state=blocked:app=prima:kind=permission:msg=") && s.ends_with("\x1b\\"), "{s:?}");
         let msg = s.split(":msg=").nth(1).unwrap().trim_end_matches("\x1b\\");
         assert_eq!(String::from_utf8(B64.decode(msg).unwrap()).unwrap(), "run it outside");
-        assert!(status_sequence("working", None, &"x".repeat(5000)).len() <= 4096);
+        // Up to the spec's 2048 bytes, a longer one visibly cut, never in the middle of a character.
+        let long = status_sequence("done", None, &"가".repeat(2000));
+        assert!(long.len() <= 4096);
+        let msg = String::from_utf8(B64.decode(long.split(":msg=").nth(1).unwrap().trim_end_matches("\x1b\\")).unwrap()).unwrap();
+        assert!(msg.len() <= MSG_BYTES && msg.len() > MSG_BYTES - 6 && msg.ends_with('…'), "{}", msg.len());
+        let whole = "word ".repeat(400);
+        let s = status_sequence("done", None, &whole);
+        let msg = String::from_utf8(B64.decode(s.split(":msg=").nth(1).unwrap().trim_end_matches("\x1b\\")).unwrap()).unwrap();
+        assert_eq!(msg, whole.trim(), "2000 bytes fit whole");
     }
 
     #[test]
