@@ -90,7 +90,16 @@ struct CommandBroker {
 impl crate::broker::Broker for CommandBroker {
     async fn handle(&self, request: Value) -> Value {
         if request["op"] == "mcp" {
-            return self.mcp.handle(&request, self.profile).await;
+            // A server's question goes to the person as the model's would, the command's timeout held.
+            let ask: Option<crate::mcp::Ask> = (!self.delegated).then(|| {
+                let (approver, hold, ledger, state) = (self.approver.clone(), self.hold.clone(), self.ledger.clone(), self.state_dir.clone());
+                Arc::new(move |q: String| {
+                    let (approver, hold, ledger, state) = (approver.clone(), hold.clone(), ledger.clone(), state.clone());
+                    Box::pin(async move { put_to_person(approver.as_ref(), &hold, &ledger, &state, &q).await.flatten() })
+                        as std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send>>
+                }) as crate::mcp::Ask
+            });
+            return self.mcp.handle(&request, self.profile, ask).await;
         }
         if request["op"] == "ask" {
             return self.ask(request["question"].as_str().unwrap_or_default()).await;
@@ -129,24 +138,40 @@ impl CommandBroker {
         if self.delegated {
             return json!({"status": "refused", "reply": "a subagent cannot ask the person; end your turn with the question, and the agent that started you gets it"});
         }
-        self.hold.store(true, std::sync::atomic::Ordering::SeqCst);
-        let answer = self.approver.ask(question).await;
-        self.hold.store(false, std::sync::atomic::Ordering::SeqCst);
-        let journal = crate::journal::Journal::new(&self.state_dir);
-        match answer {
+        match put_to_person(self.approver.as_ref(), &self.hold, &self.ledger, &self.state_dir, question).await {
             None => json!({"status": "refused", "reply": "there is no one to ask here; decide yourself, or end your turn with the question"}),
-            Some(None) => {
-                let _ = journal.append(&crate::journal::Entry::Note { text: format!("the agent asked: {question} (not answered)") });
-                json!({"status": "declined", "reply": "the person did not answer"})
-            }
-            Some(Some(a)) => {
-                let _ = self.ledger.append(Entry::User { text: format!("[answering the agent's question: {question}]\n{a}") });
-                let _ = journal.append(&crate::journal::Entry::Note { text: format!("the agent asked: {question}") });
-                let _ = journal.append(&crate::journal::Entry::User { text: a.clone(), id: Some(crate::journal::new_id("u")), key: None, parent: false });
-                json!({"status": "done", "reply": a})
-            }
+            Some(None) => json!({"status": "declined", "reply": "the person did not answer"}),
+            Some(Some(a)) => json!({"status": "done", "reply": a}),
         }
     }
+}
+
+/// Put *question* to the person, the command's timeout held while they think. The answer goes in the ledger with
+/// its question (a bare "yes" never stands alone there) and in the journal. `None`: nobody to ask; `Some(None)`:
+/// not answered.
+async fn put_to_person(
+    approver: &dyn Approver,
+    hold: &std::sync::atomic::AtomicBool,
+    ledger: &Ledger,
+    state_dir: &std::path::Path,
+    question: &str,
+) -> Option<Option<String>> {
+    hold.store(true, std::sync::atomic::Ordering::SeqCst);
+    let answer = approver.ask(question).await;
+    hold.store(false, std::sync::atomic::Ordering::SeqCst);
+    let journal = crate::journal::Journal::new(state_dir);
+    match &answer {
+        Some(Some(a)) => {
+            let _ = ledger.append(Entry::User { text: format!("[answering the agent's question: {question}]\n{a}") });
+            let _ = journal.append(&crate::journal::Entry::Note { text: format!("asked: {question}") });
+            let _ = journal.append(&crate::journal::Entry::User { text: a.clone(), id: Some(crate::journal::new_id("u")), key: None, parent: false });
+        }
+        Some(None) => {
+            let _ = journal.append(&crate::journal::Entry::Note { text: format!("asked: {question} (not answered)") });
+        }
+        None => {}
+    }
+    answer
 }
 
 /// Variables kept from every command (and server) besides the usual: a custom key variable, the person's excludes.
@@ -267,6 +292,9 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
         gate.allow.push(format!("{} mcp tools *", crate::mcp::own_command()));
         // Asking the person something leaves nothing; their answer is theirs.
         gate.allow.push(format!("{} ask *", crate::mcp::own_command()));
+        // Listing a server's resources or prompts reads nothing of them, like listing its tools.
+        gate.allow.push(format!("{} mcp resources *", crate::mcp::own_command()));
+        gate.allow.push(format!("{} mcp prompts *", crate::mcp::own_command()));
         let ledger = Ledger::new(session.ledger_path());
         let journal = crate::journal::Journal::new(&session.state_dir());
         if !journal.exists() && !messages.is_empty() {

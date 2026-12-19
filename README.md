@@ -268,7 +268,15 @@ prima mcp add docs --url https://example.com/mcp --header 'Authorization=Bearer 
 prima mcp                            # list; `prima mcp remove NAME`
 prima mcp tools files                # a server's tools, one line each; add a tool name for its schema
 prima mcp call files read_file '{"path": "todo.md"}'
+prima mcp resources files            # its resources and templates; `prima mcp read files URI` reads one
+prima mcp prompts files              # its prompts; `prima mcp prompt files NAME '{"arg": "value"}'` gets one
 ```
+
+prima speaks both revisions of the protocol: the current one without a handshake (2026-07-28, found with
+`server/discover`) and, failing that, the one with `initialize` (2025-11-25). A server that asks something mid-call
+(an elicitation form) gets its answer from you, one field at a time, through the same question as `prima ask` (with
+no one to ask, the form is declined); your answer goes in the classifier's record with its question. Sampling and
+roots, which the current revision deprecates, are not offered: a server cannot run the model on your key.
 
 Servers are kept in `~/.prima/mcp.toml`, which commands cannot write. A server process starts in `~/.prima` (or
 its `cwd`), never in the command's working directory, which the sandbox can write. `${NAME}` in `--env` and `--header` values is

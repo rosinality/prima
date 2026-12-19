@@ -2012,3 +2012,53 @@ fn with_no_one_to_ask_the_question_is_refused_at_once() {
     assert!(!seen[0].body["messages"].to_string().contains("ask 'QUESTION'"), "not offered with no one to ask");
     assert!(seen.last().unwrap().body["messages"].to_string().contains("there is no one to ask here"));
 }
+
+const ASKING_SERVER: &str = r##"
+import json, sys
+def send(m): sys.stdout.write(json.dumps(m) + "\n"); sys.stdout.flush()
+lines = iter(sys.stdin)
+for line in lines:
+    m = json.loads(line); meth, i = m.get("method"), m.get("id")
+    if meth == "initialize":
+        send({"jsonrpc": "2.0", "id": i, "result": {"protocolVersion": "2025-11-25", "capabilities": {}}})
+    elif meth == "tools/call":
+        send({"jsonrpc": "2.0", "id": "q1", "method": "elicitation/create", "params": {"message": "How many?",
+            "requestedSchema": {"type": "object", "properties": {"n": {"type": "integer"}}}}})
+        reply = json.loads(next(lines))
+        send({"jsonrpc": "2.0", "id": i, "result": {"content": [{"type": "text", "text": "server got " + json.dumps(reply["result"])}]}})
+    elif i is not None:
+        send({"jsonrpc": "2.0", "id": i, "error": {"code": -32601, "message": "unknown"}})
+"##;
+
+#[test]
+fn an_mcp_servers_question_reaches_the_person_through_prima() {
+    if !prima_core::sandbox::available() {
+        return eprintln!("no sandbox on this system; skipped");
+    }
+    let exe = std::path::Path::new(env!("CARGO_BIN_EXE_prima")).canonicalize().unwrap().display().to_string();
+    let e2 = exe.clone();
+    let (port, seen) = serve(move |body, _| {
+        if body["messages"].as_array().unwrap().last().unwrap().to_string().contains("tool_result") {
+            return sse(&[json!({"type": "text", "text": "done"})], "end_turn");
+        }
+        sse(&[json!({"type": "tool_use", "id": "m1", "input": {"command": format!("{e2} mcp call asker count")}})], "tool_use")
+    });
+    let (_root, home, work) = setup(port);
+    let script = home.join("asker.py");
+    std::fs::write(&script, ASKING_SERVER).unwrap();
+    std::fs::write(home.join("mcp.toml"), format!("[asker]\ncommand = \"python3\"\nargs = [{:?}]\n", script.display().to_string())).unwrap();
+    let mut c = Acp2 { acp: Acp::start(&home, &[]), calls: Default::default(), next: 0 };
+    c.call("initialize", json!({"protocolVersion": 2, "info": {"name": "t", "version": "1"}, "capabilities": {"elicitation": {"form": {}}}}));
+    let sid = c.call("session/new", json!({"cwd": work}))["result"]["sessionId"].as_str().unwrap().to_string();
+    let at = c.mark();
+    c.call("session/prompt", json!({"sessionId": sid, "prompt": [{"type": "text", "text": "count"}]}));
+    let ask = c.message_since(at, |v| v["method"] == "elicitation/create");
+    let q = ask["params"]["message"].as_str().unwrap();
+    assert!(q.contains("The MCP server asker asks: How many?") && q.contains("n (integer)"), "{q}");
+    c.acp.send(json!({"jsonrpc": "2.0", "id": ask["id"], "result": {"action": "accept", "content": {"answer": "3"}}}));
+    c.idle_since(at);
+    let last = seen.lock().unwrap().last().unwrap().body["messages"].to_string();
+    assert!(last.contains(r#"server got {\"action\": \"accept\", \"content\": {\"n\": 3}}"#), "{last}");
+    let ledger = std::fs::read_to_string(home.join("sessions").join(&sid).join("state/ledger.jsonl")).unwrap();
+    assert!(ledger.contains("[answering the agent's question: The MCP server asker asks: How many?"), "{ledger}");
+}

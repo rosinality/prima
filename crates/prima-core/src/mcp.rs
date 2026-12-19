@@ -36,7 +36,14 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
-pub const PROTOCOL: &str = "2025-06-18";
+/// The revision with the `initialize` handshake prima speaks to servers of that era.
+pub const PROTOCOL: &str = "2025-11-25";
+/// The revision without a handshake (each request says its version in `_meta`), tried first.
+pub const MODERN: &str = "2026-07-28";
+
+/// How the person answers a server's question (an elicitation's params in, its result out:
+/// `{"action": "accept", "content": {...}}`, `decline` or `cancel`).
+pub type Elicit = Arc<dyn Fn(Value) -> std::pin::Pin<Box<dyn std::future::Future<Output = Value> + Send>> + Send + Sync>;
 pub const TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -156,7 +163,9 @@ pub fn note(names: &[String], command: &str, sandboxed: bool) -> String {
     format!(
         "<mcp_servers>\nMCP servers the person has set up, reached from bash: `{command} tools <server>` lists a server's \
          tools, `{command} tools <server> <tool>` shows one with its input schema, and `{command} call <server> <tool> \
-         '<JSON arguments>'` calls it.{where_}\n{}\n</mcp_servers>",
+         '<JSON arguments>'` calls it; `{command} resources <server>` and `{command} read <server> <uri>` list and \
+         read its resources, `{command} prompts <server>` and `{command} prompt <server> <name> '<JSON>'` its \
+         prompts.{where_}\n{}\n</mcp_servers>",
         names.iter().map(|n| format!("- {n}")).collect::<Vec<_>>().join("\n")
     )
 }
@@ -365,25 +374,84 @@ fn take(inbox: &mut VecDeque<Value>, text: &str) {
 pub struct Client {
     transport: Transport,
     n: u64,
+    /// The server speaks the handshake-free revision: each request carries `_meta`.
+    modern: bool,
+    /// Who answers the server's questions; none: they are declined.
+    elicit: Option<Elicit>,
 }
 
 impl Client {
     /// Start (or reach) the server and say hello.
     pub async fn connect(spec: &Server) -> Result<Self> {
-        Self::connect_with(spec, None).await
+        Self::connect_with(spec, None, None).await
     }
 
-    /// As [`connect`], a stdio server started as *launch* says.
-    pub async fn connect_with(spec: &Server, launch: Option<&Launch>) -> Result<Self> {
-        let mut c = Client { transport: Transport::open(spec, launch)?, n: 0 };
+    fn capabilities(&self) -> Value {
+        if self.elicit.is_some() { json!({"elicitation": {"form": {}}}) } else { json!({}) }
+    }
+
+    /// As [`connect`], a stdio server started as *launch* says, its questions answered by *elicit*. A server of the
+    /// handshake-free revision is found by `server/discover`; any other answer (or none in a few seconds) means
+    /// the `initialize` handshake.
+    pub async fn connect_with(spec: &Server, launch: Option<&Launch>, elicit: Option<Elicit>) -> Result<Self> {
+        let mut c = Client { transport: Transport::open(spec, launch)?, n: 0, modern: false, elicit };
+        c.modern = true;
+        if let Transport::Http { version, .. } = &mut c.transport {
+            *version = Some(MODERN.to_string());
+        }
+        // A server of the older revision answers this with an error at once; one that says nothing costs a few seconds.
+        let found = tokio::time::timeout(Duration::from_secs(3), c.request("server/discover", Some(json!({})))).await;
+        match found {
+            Ok(Ok(r)) if r["supportedVersions"].as_array().is_some_and(|v| v.iter().any(|x| x == MODERN)) => return Ok(c),
+            // It stopped: say so as the handshake would.
+            Ok(Err(e)) if e.to_string().starts_with("the server stopped") => return Err(e),
+            _ => {}
+        }
+        c.modern = false;
+        if let Transport::Http { version, .. } = &mut c.transport {
+            *version = None;
+        }
         let hello = c
-            .request("initialize", Some(json!({"protocolVersion": PROTOCOL, "capabilities": {}, "clientInfo": {"name": "prima", "version": env!("CARGO_PKG_VERSION")}})))
+            .request("initialize", Some(json!({"protocolVersion": PROTOCOL, "capabilities": c.capabilities(), "clientInfo": {"name": "prima", "version": env!("CARGO_PKG_VERSION")}})))
             .await?;
         if let Transport::Http { version, .. } = &mut c.transport {
             *version = Some(hello["protocolVersion"].as_str().unwrap_or(PROTOCOL).to_string());
         }
         c.transport.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).await?;
         Ok(c)
+    }
+
+    /// A request that may need the person first (the handshake-free revision's `input_required`): the server's
+    /// questions are answered and the request sent again with the answers, a few times at most.
+    async fn request_with_input(&mut self, method: &str, mut params: Value) -> Result<Value> {
+        for _ in 0..5 {
+            let r = self.request(method, Some(params.clone())).await?;
+            if r["resultType"] != "input_required" {
+                return Ok(r);
+            }
+            let mut answers = serde_json::Map::new();
+            for (key, ask) in r["inputRequests"].as_object().into_iter().flatten() {
+                if ask["method"] != "elicitation/create" {
+                    bail!("the server asked for {}, which prima does not do", ask["method"]);
+                }
+                answers.insert(key.clone(), self.answer(ask["params"].clone()).await);
+            }
+            params["inputResponses"] = Value::Object(answers);
+            match r.get("requestState") {
+                Some(state) => params["requestState"] = state.clone(),
+                None => {
+                    params.as_object_mut().map(|o| o.remove("requestState"));
+                }
+            }
+        }
+        bail!("the server kept asking for more")
+    }
+
+    async fn answer(&self, params: Value) -> Value {
+        match &self.elicit {
+            Some(f) => f(params).await,
+            None => json!({"action": "decline"}),
+        }
     }
 
     pub async fn request(&mut self, method: &str, params: Option<Value>) -> Result<Value> {
@@ -393,6 +461,17 @@ impl Client {
         if let Some(p) = params {
             msg["params"] = p;
         }
+        // Without a handshake, each request says the revision, the client and what it can do.
+        if self.modern {
+            if !msg["params"].is_object() {
+                msg["params"] = json!({});
+            }
+            msg["params"]["_meta"] = json!({
+                "io.modelcontextprotocol/protocolVersion": MODERN,
+                "io.modelcontextprotocol/clientInfo": {"name": "prima", "version": env!("CARGO_PKG_VERSION")},
+                "io.modelcontextprotocol/clientCapabilities": self.capabilities(),
+            });
+        }
         self.transport.send(&msg).await?;
         loop {
             let m = self.transport.receive().await?;
@@ -401,6 +480,9 @@ impl Client {
                 if let Some(rid) = m.get("id") {
                     let reply = if method == "ping" {
                         json!({"jsonrpc": "2.0", "id": rid, "result": {}})
+                    } else if method == "elicitation/create" {
+                        // The server's question, while our request waits.
+                        json!({"jsonrpc": "2.0", "id": rid, "result": self.answer(m["params"].clone()).await})
                     } else {
                         json!({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "not supported by this client"}})
                     };
@@ -435,7 +517,43 @@ impl Client {
     }
 
     pub async fn call(&mut self, tool: &str, arguments: Value) -> Result<Value> {
-        self.request("tools/call", Some(json!({"name": tool, "arguments": arguments}))).await
+        self.request_with_input("tools/call", json!({"name": tool, "arguments": arguments})).await
+    }
+
+    /// Every page of a list (`resources/list`, `prompts/list`, …), the items under *key*.
+    async fn list(&mut self, method: &str, key: &str) -> Result<Vec<Value>> {
+        let mut found = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..50 {
+            let page = match self.request(method, Some(cursor.as_ref().map(|c| json!({"cursor": c})).unwrap_or(json!({})))).await {
+                Ok(p) => p,
+                // A server without the feature says so with an error: nothing of it.
+                Err(_) if found.is_empty() && cursor.is_none() => return Ok(found),
+                Err(e) => return Err(e),
+            };
+            found.extend(page[key].as_array().into_iter().flatten().cloned());
+            match page["nextCursor"].as_str() {
+                Some(c) => cursor = Some(c.to_string()),
+                None => return Ok(found),
+            }
+        }
+        bail!("the server's {method} ran past 50 pages")
+    }
+
+    pub async fn resources(&mut self) -> Result<(Vec<Value>, Vec<Value>)> {
+        Ok((self.list("resources/list", "resources").await?, self.list("resources/templates/list", "resourceTemplates").await?))
+    }
+
+    pub async fn read(&mut self, uri: &str) -> Result<Value> {
+        self.request_with_input("resources/read", json!({"uri": uri})).await
+    }
+
+    pub async fn prompts(&mut self) -> Result<Vec<Value>> {
+        self.list("prompts/list", "prompts").await
+    }
+
+    pub async fn prompt(&mut self, name: &str, arguments: Value) -> Result<Value> {
+        self.request_with_input("prompts/get", json!({"name": name, "arguments": arguments})).await
     }
 
     /// The server's process (a stdio server), which leads its own process group.
@@ -454,6 +572,104 @@ impl Client {
             }
         }
     }
+}
+
+/// How a question is put to the person: the text in, their answer out (`None`: not answered).
+pub type Ask = Arc<dyn Fn(String) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send>> + Send + Sync>;
+
+/// A server's questions (form elicitations) put to the person one field at a time through *ask*, the answers typed
+/// as the form says; a field not answered, or one that does not fit, declines the whole form.
+pub fn elicit_by(server: String, ask: Ask) -> Elicit {
+    Arc::new(move |params: Value| {
+        let (server, ask) = (server.clone(), ask.clone());
+        Box::pin(async move {
+            if params["mode"].as_str().is_some_and(|m| m != "form") {
+                return json!({"action": "decline"});
+            }
+            let message = params["message"].as_str().unwrap_or_default().to_string();
+            let schema = &params["requestedSchema"];
+            let mut content = serde_json::Map::new();
+            for (name, field) in schema["properties"].as_object().into_iter().flatten() {
+                let title = field["title"].as_str().unwrap_or(name);
+                let kind = field["type"].as_str().unwrap_or("string");
+                let choices = field["enum"].as_array().map(|e| format!(" (one of: {})", e.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "))).unwrap_or_default();
+                let q = format!("The MCP server {server} asks: {message}\n{title} ({kind}){choices}");
+                let Some(a) = ask(q).await else { return json!({"action": "decline"}) };
+                let a = a.trim();
+                let value = match kind {
+                    "number" => a.parse::<f64>().ok().map(Value::from),
+                    "integer" => a.parse::<i64>().ok().map(Value::from),
+                    "boolean" => match a.to_lowercase().as_str() {
+                        "y" | "yes" | "true" => Some(Value::Bool(true)),
+                        "n" | "no" | "false" => Some(Value::Bool(false)),
+                        _ => None,
+                    },
+                    _ => Some(Value::from(a)),
+                };
+                let Some(value) = value else { return json!({"action": "decline"}) };
+                content.insert(name.clone(), value);
+            }
+            json!({"action": "accept", "content": content})
+        })
+    })
+}
+
+/// A server's resources and templates, one line each.
+pub fn resource_lines(resources: &[Value], templates: &[Value]) -> String {
+    let line = |uri: &str, r: &Value| {
+        let desc = r["description"].as_str().or(r["title"].as_str()).unwrap_or_default();
+        let mime = r["mimeType"].as_str().map(|m| format!(" ({m})")).unwrap_or_default();
+        format!("{uri}  {}{}{mime}", r["name"].as_str().unwrap_or_default(), if desc.is_empty() { String::new() } else { format!(" — {}", desc.lines().next().unwrap_or_default()) })
+    };
+    let mut out: Vec<String> = resources.iter().map(|r| line(r["uri"].as_str().unwrap_or_default(), r)).collect();
+    out.extend(templates.iter().map(|t| line(t["uriTemplate"].as_str().unwrap_or_default(), t)));
+    if out.is_empty() { "no resources".into() } else { out.join("\n") }
+}
+
+/// What `resources/read` gave: text as it is, anything else saved to a file and named.
+pub fn read_text(result: &Value, save_dir: &Path) -> String {
+    use base64::Engine;
+    let mut out = Vec::new();
+    for c in result["contents"].as_array().into_iter().flatten() {
+        if let Some(t) = c["text"].as_str() {
+            out.push(t.to_string());
+        } else if let Some(b) = c["blob"].as_str() {
+            let name: String = c["uri"].as_str().unwrap_or("resource").rsplit('/').next().unwrap_or("resource").chars().filter(|ch| ch.is_ascii_alphanumeric() || "._-".contains(*ch)).collect();
+            let path = save_dir.join(format!("mcp-{}-{}", std::process::id(), if name.is_empty() { "resource".into() } else { name }));
+            let _ = std::fs::create_dir_all(save_dir);
+            match base64::engine::general_purpose::STANDARD.decode(b).map(|bytes| std::fs::write(&path, bytes)) {
+                Ok(Ok(())) => out.push(format!("[{} saved to {}]", c["mimeType"].as_str().unwrap_or("binary"), path.display())),
+                _ => out.push("[binary content that could not be saved]".into()),
+            }
+        }
+    }
+    out.join("\n")
+}
+
+/// A server's prompts, one line each, with their arguments (`*` required).
+pub fn prompt_lines(prompts: &[Value]) -> String {
+    let lines: Vec<String> = prompts
+        .iter()
+        .map(|p| {
+            let args: Vec<String> = p["arguments"].as_array().into_iter().flatten()
+                .map(|a| format!("{}{}", a["name"].as_str().unwrap_or_default(), if a["required"] == true { "*" } else { "" }))
+                .collect();
+            let desc = p["description"].as_str().unwrap_or_default().lines().next().unwrap_or_default();
+            format!("{}({})  {desc}", p["name"].as_str().unwrap_or_default(), args.join(", "))
+        })
+        .collect();
+    if lines.is_empty() { "no prompts".into() } else { lines.join("\n") }
+}
+
+/// A prompt's messages as text, each under its role.
+pub fn prompt_text(result: &Value, save_dir: &Path) -> String {
+    result["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|m| format!("[{}]\n{}", m["role"].as_str().unwrap_or("user"), result_text(&json!({"content": [m["content"].clone()]}), save_dir)))
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 /// A tool's result as text: its text parts, and for an image or audio part where it was saved.
@@ -511,6 +727,107 @@ pub fn start_dir(spec: &Server, home: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A server of the handshake-free revision: every request must carry `_meta`; a call needs the person first.
+    const MODERN_SERVER: &str = r##"
+import json, sys
+def send(m): sys.stdout.write(json.dumps(m) + "\n"); sys.stdout.flush()
+for line in sys.stdin:
+    m = json.loads(line); meth, i, p = m.get("method"), m.get("id"), m.get("params") or {}
+    meta = p.get("_meta") or {}
+    if i is None: continue
+    if meta.get("io.modelcontextprotocol/protocolVersion") != "2026-07-28":
+        send({"jsonrpc": "2.0", "id": i, "error": {"code": -32022, "message": "no version"}}); continue
+    if meth == "server/discover":
+        send({"jsonrpc": "2.0", "id": i, "result": {"resultType": "complete", "supportedVersions": ["2026-07-28"], "capabilities": {"tools": {}}}})
+    elif meth == "tools/call":
+        if "inputResponses" in p:
+            a = p["inputResponses"]["who"]
+            send({"jsonrpc": "2.0", "id": i, "result": {"resultType": "complete", "content": [{"type": "text", "text": "hello " + a["content"]["name"] + " " + p.get("requestState", "")}]}})
+        else:
+            caps = meta["io.modelcontextprotocol/clientCapabilities"]
+            assert "elicitation" in caps, caps
+            send({"jsonrpc": "2.0", "id": i, "result": {"resultType": "input_required", "requestState": "s1",
+                "inputRequests": {"who": {"method": "elicitation/create", "params": {"mode": "form", "message": "Who is it?",
+                "requestedSchema": {"type": "object", "properties": {"name": {"type": "string", "title": "Name"}}, "required": ["name"]}}}}}})
+    elif meth == "resources/list":
+        send({"jsonrpc": "2.0", "id": i, "result": {"resources": [{"uri": "file:///notes.md", "name": "notes", "mimeType": "text/markdown"}]}})
+    elif meth == "resources/templates/list":
+        send({"jsonrpc": "2.0", "id": i, "result": {"resourceTemplates": [{"uriTemplate": "file:///{path}", "name": "any file"}]}})
+    elif meth == "resources/read":
+        send({"jsonrpc": "2.0", "id": i, "result": {"contents": [{"uri": p["uri"], "mimeType": "text/markdown", "text": "# Notes"},
+            {"uri": "file:///pic.png", "mimeType": "image/png", "blob": "aGVsbG8="}]}})
+    elif meth == "prompts/list":
+        send({"jsonrpc": "2.0", "id": i, "result": {"prompts": [{"name": "review", "description": "Review code", "arguments": [{"name": "lang", "required": True}]}]}})
+    elif meth == "prompts/get":
+        send({"jsonrpc": "2.0", "id": i, "result": {"messages": [{"role": "user", "content": {"type": "text", "text": "Review this " + p["arguments"]["lang"]}}]}})
+    else:
+        send({"jsonrpc": "2.0", "id": i, "error": {"code": -32601, "message": "unknown"}})
+"##;
+
+    /// A server of the older revision: no discover, a handshake, and a question sent as its own request mid-call.
+    const LEGACY_ASKING: &str = r##"
+import json, sys
+def send(m): sys.stdout.write(json.dumps(m) + "\n"); sys.stdout.flush()
+lines = iter(sys.stdin)
+for line in lines:
+    m = json.loads(line); meth, i, p = m.get("method"), m.get("id"), m.get("params") or {}
+    if meth == "initialize":
+        assert p["protocolVersion"] == "2025-11-25", p
+        assert p["capabilities"].get("elicitation") == {"form": {}}, p
+        send({"jsonrpc": "2.0", "id": i, "result": {"protocolVersion": "2025-11-25", "capabilities": {}}})
+    elif meth == "tools/call":
+        send({"jsonrpc": "2.0", "id": "q1", "method": "elicitation/create", "params": {"message": "How many?",
+            "requestedSchema": {"type": "object", "properties": {"n": {"type": "integer"}}}}})
+        reply = json.loads(next(lines))
+        send({"jsonrpc": "2.0", "id": i, "result": {"content": [{"type": "text", "text": "got " + json.dumps(reply["result"])}]}})
+    elif i is not None:
+        send({"jsonrpc": "2.0", "id": i, "error": {"code": -32601, "message": "unknown"}})
+"##;
+
+    fn script_server(d: &Path, name: &str, body: &str) -> Server {
+        let script = d.join(name);
+        std::fs::write(&script, body).unwrap();
+        Server { command: Some("python3".into()), args: vec![script.display().to_string()], cwd: Some(d.display().to_string()), ..Default::default() }
+    }
+
+    fn answering(answer: &'static str) -> Option<Elicit> {
+        let ask: Ask = Arc::new(move |_q: String| Box::pin(async move { Some(answer.to_string()) }));
+        Some(elicit_by("srv".into(), ask))
+    }
+
+    #[tokio::test]
+    async fn speaks_to_a_server_without_the_handshake_and_answers_its_questions() {
+        let d = tempfile::tempdir().unwrap();
+        let spec = script_server(d.path(), "modern.py", MODERN_SERVER);
+        let start = std::time::Instant::now();
+        let mut c = Client::connect_with(&spec, None, answering("Ada")).await.unwrap();
+        assert!(c.modern && start.elapsed() < Duration::from_secs(2));
+        let r = c.call("greet", json!({})).await.unwrap();
+        assert_eq!(result_text(&r, d.path()), "hello Ada s1", "answered, and sent again with the state");
+        let (res, tpl) = c.resources().await.unwrap();
+        assert_eq!(resource_lines(&res, &tpl), "file:///notes.md  notes (text/markdown)\nfile:///{path}  any file");
+        let read = read_text(&c.read("file:///notes.md").await.unwrap(), d.path());
+        assert!(read.starts_with("# Notes\n[image/png saved to "), "{read}");
+        assert_eq!(prompt_lines(&c.prompts().await.unwrap()), "review(lang*)  Review code");
+        assert_eq!(prompt_text(&c.prompt("review", json!({"lang": "rust"})).await.unwrap(), d.path()), "[user]\nReview this rust");
+        c.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_older_server_asks_mid_call_and_gets_a_typed_answer() {
+        let d = tempfile::tempdir().unwrap();
+        let spec = script_server(d.path(), "legacy.py", LEGACY_ASKING);
+        let mut c = Client::connect_with(&spec, None, answering("3")).await.unwrap();
+        assert!(!c.modern);
+        let r = c.call("count", json!({})).await.unwrap();
+        assert_eq!(result_text(&r, d.path()), r#"got {"action": "accept", "content": {"n": 3}}"#);
+        c.close().await;
+        // Not a number: the whole form is declined.
+        let mut c = Client::connect_with(&spec, None, answering("lots")).await.unwrap();
+        let r = c.call("count", json!({})).await.unwrap();
+        assert_eq!(result_text(&r, d.path()), r#"got {"action": "decline"}"#);
+    }
 
     #[test]
     fn expands_variables_from_the_environment() {

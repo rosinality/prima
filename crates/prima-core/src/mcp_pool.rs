@@ -69,6 +69,8 @@ pub struct Pool {
     started: Mutex<HashSet<Key>>,
     /// Servers the ACP client supplied for this session: kept in memory only (their specs may hold secrets).
     supplied: Mutex<BTreeMap<String, Server>>,
+    /// How the command calling now puts a server's question to the person (servers outlive commands).
+    asker: Arc<Mutex<Option<mcp::Ask>>>,
 }
 
 impl Pool {
@@ -81,6 +83,7 @@ impl Pool {
             servers: Default::default(),
             started: Default::default(),
             supplied: Default::default(),
+            asker: Default::default(),
         });
         // Stop idle servers; ends with the pool.
         let weak = Arc::downgrade(&pool);
@@ -182,7 +185,8 @@ impl Pool {
 
     /// Answer a command's request (`{"op": "mcp", "action": "tools"|"call", ...}`), made from a command that ran
     /// under *profile*. `{"status": "local"}` hands it back: a server of the person's own that starts per call.
-    pub async fn handle(&self, req: &Value, profile: Profile) -> Value {
+    pub async fn handle(&self, req: &Value, profile: Profile, ask: Option<mcp::Ask>) -> Value {
+        *self.asker.lock().unwrap() = ask;
         let server = req["server"].as_str().unwrap_or_default();
         let spec = match self.resolve(server) {
             Ok(Some(s)) => s,
@@ -223,7 +227,18 @@ impl Pool {
                 notes.push(format!("[prima: {name} was started again (it had stopped, or was idle for {} minutes), so what it held is gone]", IDLE.as_secs() / 60));
             }
             let launch = self.launch(spec, side)?;
-            l.client = Some(Client::connect_with(spec, launch.as_ref()).await?);
+            // Its questions go to the person through whichever command is calling then.
+            let asker = self.asker.clone();
+            let ask: mcp::Ask = Arc::new(move |q: String| {
+                let current = asker.lock().unwrap().clone();
+                Box::pin(async move {
+                    match current {
+                        Some(a) => a(q).await,
+                        None => None,
+                    }
+                })
+            });
+            l.client = Some(Client::connect_with(spec, launch.as_ref(), Some(mcp::elicit_by(name.to_string(), ask))).await?);
         }
         l.busy = true;
         l.last = Instant::now();
@@ -236,6 +251,16 @@ impl Pool {
                     let dir = self.paths.context_dir.join("outputs");
                     (mcp::result_text(&r, &dir), r["isError"] == true)
                 })
+            }
+            Some("resources") => client.resources().await.map(|(r, t)| (mcp::resource_lines(&r, &t), false)),
+            Some("read") => {
+                let dir = self.paths.context_dir.join("outputs");
+                client.read(req["uri"].as_str().unwrap_or_default()).await.map(|r| (mcp::read_text(&r, &dir), false))
+            }
+            Some("prompts") => client.prompts().await.map(|p| (mcp::prompt_lines(&p), false)),
+            Some("prompt") => {
+                let dir = self.paths.context_dir.join("outputs");
+                client.prompt(req["name"].as_str().unwrap_or_default(), req["arguments"].clone()).await.map(|r| (mcp::prompt_text(&r, &dir), false))
             }
             other => Err(anyhow!("unknown MCP action {other:?}")),
         };
@@ -277,12 +302,12 @@ mod tests {
         std::fs::write(d.path().join("mcp.toml"), "[web]\nurl = \"http://127.0.0.1:9/mcp\"\npersistent = true\n\n[plain]\ncommand = \"true\"\n").unwrap();
         let paths = Paths { workdir: d.path().into(), context_dir: d.path().join("c"), state_dir: d.path().join("s"), prima_home: d.path().into() };
         let pool = Pool::new(d.path().into(), paths, SandboxConfig::default(), vec![]);
-        let r = pool.handle(&json!({"op": "mcp", "action": "tools", "server": "web"}), Profile::Contained).await;
+        let r = pool.handle(&json!({"op": "mcp", "action": "tools", "server": "web"}), Profile::Contained, None).await;
         assert_eq!(r["status"], "error");
         assert!(r["reply"].as_str().unwrap().contains("escalate: true"), "{r}");
-        let r = pool.handle(&json!({"op": "mcp", "action": "tools", "server": "plain"}), Profile::Contained).await;
+        let r = pool.handle(&json!({"op": "mcp", "action": "tools", "server": "plain"}), Profile::Contained, None).await;
         assert_eq!(r["status"], "local", "a server started per call is the command's to start: {r}");
-        let r = pool.handle(&json!({"op": "mcp", "action": "tools", "server": "nope"}), Profile::Contained).await;
+        let r = pool.handle(&json!({"op": "mcp", "action": "tools", "server": "nope"}), Profile::Contained, None).await;
         assert!(r["reply"].as_str().unwrap().contains("there are: plain, web"), "{r}");
     }
 }

@@ -36,6 +36,38 @@ pub enum McpCommand {
     Tools { server: String, tool: Option<String> },
     /// Call a tool with JSON arguments (`-` reads them from stdin).
     Call { server: String, tool: String, arguments: Option<String> },
+    /// A server's resources (and resource templates), one line each.
+    Resources { server: String },
+    /// Read a resource by its URI: text is printed, anything else saved to a file and named.
+    Read { server: String, uri: String },
+    /// A server's prompts, one line each with their arguments (`*` required).
+    Prompts { server: String },
+    /// Get a prompt's messages, with its arguments as a JSON object of strings.
+    Prompt { server: String, name: String, arguments: Option<String> },
+}
+
+/// A server's questions, from a command prima runs: put to the person through prima (`prima ask`).
+fn ask_through_prima(server: &str) -> mcp::Elicit {
+    let ask: mcp::Ask = std::sync::Arc::new(|q: String| {
+        Box::pin(async move {
+            let req = serde_json::json!({"op": "ask", "question": q});
+            let a = tokio::task::spawn_blocking(move || prima_core::broker::request(&req)).await.ok()??.ok()?;
+            (a["status"] == "done").then(|| a["reply"].as_str().unwrap_or_default().to_string())
+        })
+    });
+    mcp::elicit_by(server.to_string(), ask)
+}
+
+/// Run *f* on a server of the person's own, started for this call (its questions go through prima when there is one).
+fn per_call<T>(home: &Path, name: &str, f: impl AsyncFnOnce(&mut Client) -> Result<T>) -> Result<T> {
+    let spec = server(home, name)?;
+    tokio::runtime::Runtime::new()?.block_on(async {
+        let elicit = std::env::var_os("PRIMA_BROKER").map(|_| ask_through_prima(name));
+        let mut c = Client::connect_with(&spec, None, elicit).await?;
+        let r = f(&mut c).await;
+        c.close().await;
+        r
+    })
 }
 
 fn pairs(items: &[String], what: &str) -> Result<BTreeMap<String, String>> {
@@ -78,6 +110,34 @@ pub fn run(home: &Path, action: Option<McpCommand>) -> Result<()> {
             println!("removed {name}");
             Ok(())
         }
+        Some(McpCommand::Resources { server: name }) => {
+            if let Some(done) = through_prima(serde_json::json!({"op": "mcp", "action": "resources", "server": name}))? {
+                return done;
+            }
+            per_call(home, &name, async |c| c.resources().await).map(|(r, t)| println!("{}", mcp::resource_lines(&r, &t)))
+        }
+        Some(McpCommand::Read { server: name, uri }) => {
+            if let Some(done) = through_prima(serde_json::json!({"op": "mcp", "action": "read", "server": name, "uri": uri}))? {
+                return done;
+            }
+            per_call(home, &name, async |c| c.read(&uri).await).map(|r| println!("{}", mcp::read_text(&r, &save_dir())))
+        }
+        Some(McpCommand::Prompts { server: name }) => {
+            if let Some(done) = through_prima(serde_json::json!({"op": "mcp", "action": "prompts", "server": name}))? {
+                return done;
+            }
+            per_call(home, &name, async |c| c.prompts().await).map(|p| println!("{}", mcp::prompt_lines(&p)))
+        }
+        Some(McpCommand::Prompt { server: name, name: prompt, arguments }) => {
+            let args: Value = serde_json::from_str(arguments.as_deref().unwrap_or("{}")).context("the arguments are not JSON")?;
+            if !args.as_object().is_some_and(|o| o.values().all(Value::is_string)) {
+                bail!("a prompt's arguments are a JSON object of strings");
+            }
+            if let Some(done) = through_prima(serde_json::json!({"op": "mcp", "action": "prompt", "server": name, "name": prompt, "arguments": args}))? {
+                return done;
+            }
+            per_call(home, &name, async |c| c.prompt(&prompt, args).await).map(|r| println!("{}", mcp::prompt_text(&r, &save_dir())))
+        }
         Some(McpCommand::Tools { server: name, tool }) => {
             if let Some(done) = through_prima(serde_json::json!({"op": "mcp", "action": "tools", "server": name, "tool": tool}))? {
                 return done;
@@ -119,7 +179,8 @@ pub fn run(home: &Path, action: Option<McpCommand>) -> Result<()> {
             }
             let spec = server(home, &name)?;
             tokio::runtime::Runtime::new()?.block_on(async {
-                let mut c = Client::connect(&spec).await?;
+                let elicit = std::env::var_os("PRIMA_BROKER").map(|_| ask_through_prima(&name));
+                let mut c = Client::connect_with(&spec, None, elicit).await?;
                 let r = c.call(&tool, args).await;
                 c.close().await;
                 let r = r?;
