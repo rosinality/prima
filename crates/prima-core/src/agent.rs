@@ -33,6 +33,10 @@ pub enum Event {
     ToolStart { id: String, command: String, escalate: bool },
     ToolDecision { id: String, ran: bool, how: String },
     ToolEnd { id: String, result: String, ok: bool },
+    /// A running command's output as it is written (an interface that shows it live).
+    Output { id: String, data: Vec<u8> },
+    /// How a command that ran ended: its exit code, none when it was killed or cancelled.
+    Exited { id: String, code: Option<i32> },
     Meter(String),
     Notice(String),
     Retry { wait_s: f64, reason: String },
@@ -65,6 +69,9 @@ pub enum Status {
 
 pub type EventFn = Arc<dyn Fn(Event) + Send + Sync>;
 
+/// The command running now (its tool call id) and what cancels it alone.
+pub type RunningCall = Arc<std::sync::Mutex<Option<(String, CancellationToken)>>>;
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Meta {
     totals: Totals,
@@ -89,6 +96,8 @@ pub struct Agent<M: Model, R: Reviewer> {
     journal: crate::journal::Journal,
     /// The id and idempotency key the next message submitted goes in with (an editor's prompt).
     message_meta: Option<(String, Option<String>)>,
+    /// The command running now, and what cancels it alone.
+    running_call: RunningCall,
     /// The id of the reply the model is writing: set before each request, read by an editor as the text streams.
     reply_id: Arc<std::sync::Mutex<String>>,
     saved_sha: String,
@@ -181,6 +190,7 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
             messages,
             journal,
             message_meta: None,
+            running_call: Default::default(),
             reply_id: Default::default(),
             saved_sha: String::new(),
             edited_pending: false,
@@ -669,6 +679,20 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
         self.reply_id.clone()
     }
 
+    /// The command running now and its cancel, for an interface that can stop one command and let the turn go on.
+    pub fn running_call_handle(&self) -> RunningCall {
+        self.running_call.clone()
+    }
+
+    /// What the files changed since the person's current message began, as (operation, path, old path) and a
+    /// git patch with absolute paths; none without snapshots or changes.
+    pub async fn message_changes(&mut self) -> Option<(Vec<crate::snapshot::Change>, String)> {
+        self.finish_snapshot().await;
+        let snaps = self.snapshots.clone().ok()?;
+        let from = crate::snapshot::records(&self.session.state_dir()).into_iter().rev().find(|r| !r.tree.is_empty())?.tree;
+        tokio::task::spawn_blocking(move || snaps.changes(&from)).await.ok()?.ok().filter(|(c, _)| !c.is_empty())
+    }
+
     /// The journal, for an interface that replays the conversation with its ids.
     pub fn journal(&self) -> &crate::journal::Journal {
         &self.journal
@@ -1051,7 +1075,7 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
             Decision::Run { profile, how } => {
                 // The files as they were before this message, before anything runs.
                 self.finish_snapshot().await;
-                self.decided(id, true, how.clone());
+                self.decided(id.clone(), true, how.clone());
                 let paths = Paths {
                     workdir: self.workdir.clone(),
                     context_dir: self.session.context_dir(),
@@ -1076,8 +1100,17 @@ impl<M: Model, R: Reviewer> Agent<M, R> {
                     session_dir: &self.session.dir,
                     secret_envs: &secret_envs,
                     broker: subagents.map(|s| std::sync::Arc::new(s) as std::sync::Arc<dyn crate::broker::Broker>),
+                    on_output: Some({
+                        let (events, id) = (self.events.clone(), id.clone());
+                        std::sync::Arc::new(move |b: &[u8]| events(Event::Output { id: id.clone(), data: b.to_vec() }))
+                    }),
                 };
-                let outcome = bash::run(run, cancel).await;
+                // The command can be cancelled on its own (the turn goes on) or with the turn.
+                let own = cancel.child_token();
+                *self.running_call.lock().unwrap() = Some((id.clone(), own.clone()));
+                let outcome = bash::run(run, &own).await;
+                *self.running_call.lock().unwrap() = None;
+                self.emit(Event::Exited { id: id.clone(), code: outcome.as_ref().ok().and_then(|o| o.exit_code) });
                 self.bill_subagents();
                 // A `prima -p` still working after its command ended was meant for the background: say how.
                 if let Some(m) = &self.manager {

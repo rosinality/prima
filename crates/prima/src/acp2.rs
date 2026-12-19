@@ -39,6 +39,10 @@ pub struct V2 {
     pub reply_id: Mutex<Option<Arc<Mutex<String>>>>,
     /// The session's config options as last sent, for a resume while a turn holds the agent.
     config: Mutex<Value>,
+    /// The command running now and what cancels it alone (the agent's handle).
+    pub running_call: Mutex<Option<prima_core::agent::RunningCall>>,
+    /// Commands seen, by tool call id: what each runs, and whether the client cancelled it.
+    commands: Mutex<HashMap<String, (String, bool)>>,
 }
 
 impl V2 {
@@ -52,6 +56,8 @@ impl V2 {
             permissions: Default::default(),
             reply_id: Default::default(),
             config: Mutex::new(json!([])),
+            running_call: Default::default(),
+            commands: Default::default(),
         }
     }
 
@@ -102,6 +108,11 @@ fn state(state: &str, stop: Option<&str>, error: Option<&str>) -> Value {
     u
 }
 
+/// The terminal a command's output is shown in: one per tool call.
+fn terminal_id(tool: &str) -> String {
+    format!("t-{tool}")
+}
+
 fn tool_title(command: &str, escalate: bool) -> String {
     if escalate { format!("{} (outside the sandbox)", first_line(command)) } else { first_line(command) }
 }
@@ -128,14 +139,44 @@ pub fn event(out: &Out, session: &str, st: &V2, current: &Mutex<String>, e: &Eve
         }
         Event::ToolStart { id, command, escalate } => {
             *current.lock().unwrap() = id.clone();
+            st.commands.lock().unwrap().insert(id.clone(), (command.clone(), false));
             json!({"sessionUpdate": "tool_call_update", "toolCallId": id, "name": "bash", "title": tool_title(command, *escalate),
                    "kind": "execute", "status": "pending", "rawInput": {"command": command, "escalate": escalate}})
         }
-        Event::ToolDecision { id, ran: true, .. } => json!({"sessionUpdate": "tool_call_update", "toolCallId": id, "status": "in_progress"}),
-        Event::ToolDecision { id, ran: false, how } => json!({"sessionUpdate": "tool_call_update", "toolCallId": id, "status": "failed",
-            "content": [{"type": "content", "content": text(&format!("Not run: {how}"))}]}),
-        Event::ToolEnd { id, result, ok } => json!({"sessionUpdate": "tool_call_update", "toolCallId": id,
-            "status": if *ok { "completed" } else { "failed" }, "content": [{"type": "content", "content": text(result)}]}),
+        Event::ToolDecision { id, ran: true, .. } => {
+            // It runs: its output goes to a terminal of its own, and it can be cancelled alone.
+            let command = st.commands.lock().unwrap().get(id).map(|c| c.0.clone()).unwrap_or_default();
+            st.send(out, session, json!({"sessionUpdate": "terminal_update", "terminalId": terminal_id(id), "command": command,
+                "cwd": st.cwd, "capabilities": {"cancel": {}}}));
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": id, "status": "in_progress", "capabilities": {"cancel": {}},
+                   "content": [{"type": "terminal", "terminalId": terminal_id(id)}]})
+        }
+        Event::Output { id, data } => {
+            use base64::Engine;
+            json!({"sessionUpdate": "terminal_output_chunk", "terminalId": terminal_id(id),
+                   "data": base64::engine::general_purpose::STANDARD.encode(data)})
+        }
+        Event::Exited { id, code } => {
+            let status = match code {
+                Some(c) => json!({"exitCode": c}),
+                None => json!({"signal": "SIGKILL"}),
+            };
+            json!({"sessionUpdate": "terminal_update", "terminalId": terminal_id(id), "exitStatus": status})
+        }
+        Event::ToolDecision { id, ran: false, how } => {
+            st.commands.lock().unwrap().remove(id);
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": id, "status": "failed",
+                   "content": [{"type": "content", "content": text(&format!("Not run: {how}"))}]})
+        }
+        Event::ToolEnd { id, result, ok } => {
+            let (ran, cancelled) = st.commands.lock().unwrap().remove(id).map(|c| (true, c.1)).unwrap_or((false, false));
+            let mut content = vec![json!({"type": "content", "content": text(result)})];
+            if ran {
+                content.insert(0, json!({"type": "terminal", "terminalId": terminal_id(id)}));
+            }
+            let status = if cancelled { "cancelled" } else if *ok { "completed" } else { "failed" };
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": id, "status": status, "content": content})
+        }
         Event::Reported(id) => json!({"sessionUpdate": "notice", "severity": "info",
             "title": format!("subagent {id} reported; its report goes with the next message")}),
         Event::Usage { used, size, cost_usd } => usage(*used, *size, *cost_usd),
@@ -376,6 +417,22 @@ async fn run_turns(out: Out, session: String, live: Arc<Live>, mut first: Option
             Ok(None) => state("idle", Some("end_turn"), None),
             Err(e) => state("idle", Some("error"), Some(&format!("{e:#}"))),
         };
+        // What the files changed in this message, as one diff.
+        if let Some((changes, patch)) = agent.message_changes().await {
+            let changes: Vec<Value> = changes
+                .into_iter()
+                .map(|(op, path, old)| match old {
+                    Some(o) => json!({"operation": op, "oldPath": o, "path": path}),
+                    None => json!({"operation": op, "path": path}),
+                })
+                .collect();
+            let mut diff = json!({"type": "diff", "changes": changes});
+            if !patch.trim().is_empty() {
+                diff["patch"] = json!({"format": "git_patch", "text": patch});
+            }
+            st.send(&out, &session, json!({"sessionUpdate": "tool_call_update", "toolCallId": new_id("changes-"), "name": "changes",
+                "title": "Files changed", "kind": "edit", "status": "completed", "content": [diff]}));
+        }
         st.running.store(false, Ordering::SeqCst);
         st.send(&out, &session, update);
         drop(agent);
@@ -508,8 +565,26 @@ pub async fn handle(method: &str, params: Value, server: &Server) -> Reply {
             *live.v2.as_ref().unwrap().config.lock().unwrap() = config.clone();
             Ok(json!({"configOptions": config}))
         }
-        // Nothing prima runs advertises a way to cancel it on its own yet.
-        "tool_call/cancel" | "terminal/cancel" => Err((-32602, "this item cannot be cancelled on its own".to_string()).into()),
+        // One command stopped; the turn goes on, and the model is told it was interrupted.
+        "tool_call/cancel" | "terminal/cancel" => {
+            let live = live_session(server, &sid)?;
+            let st = live.v2.clone().unwrap();
+            let wanted = match method {
+                "tool_call/cancel" => params["toolCallId"].as_str().map(String::from),
+                _ => params["terminalId"].as_str().and_then(|t| t.strip_prefix("t-")).map(String::from),
+            };
+            let running = st.running_call.lock().unwrap().as_ref().and_then(|h| h.lock().unwrap().clone());
+            match (wanted, running) {
+                (Some(w), Some((id, token))) if w == id => {
+                    if let Some(c) = st.commands.lock().unwrap().get_mut(&id) {
+                        c.1 = true;
+                    }
+                    token.cancel();
+                    Ok(json!({}))
+                }
+                _ => Err((-32602, "that is not running, or cannot be cancelled".to_string()).into()),
+            }
+        }
         "$/cancel_request" => Ok(Value::Null),
         m if m.starts_with("_prima/") => Box::pin(crate::acp::handle(method, params, server)).await,
         _ => Err((-32601, format!("prima does not handle {method}")).into()),

@@ -368,7 +368,7 @@ impl App {
             Event::Subagents(list) => self.subagents = list,
             Event::Reported(id) => self.items.push(Item::Notice(format!("subagent {id} reported"))),
             // The meter line and notices already say these.
-            Event::Inserted(_) | Event::Usage { .. } | Event::Compaction { .. } => {}
+            Event::Inserted(_) | Event::Usage { .. } | Event::Compaction { .. } | Event::Output { .. } | Event::Exited { .. } => {}
             Event::TurnEnd { status, reply } => {
                 self.busy = false;
                 match status {

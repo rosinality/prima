@@ -450,6 +450,11 @@ version 1 as above, and prima's own subagents and web page stay on it. In versio
 - The meter is `usage_update` (context used, the window, the cost with subagents'), prima's notices are `notice`,
   a compaction is `compaction_update` with its summary, and a command put to you makes the session
   `requires_action` until you answer (a cancel withdraws the question).
+- Each command that runs is shown as a terminal whose output arrives as it is written, ending with its exit code,
+  and can be cancelled on its own (`tool_call/cancel` or `terminal/cancel`): the command stops, the model is told
+  it was interrupted, and the turn goes on. At the end of each turn the files it changed come as one diff (each
+  file added, deleted, modified or moved, and a git patch with absolute paths), from the snapshot taken when the
+  message came in.
 - Not taken: MCP servers and additional directories from the client (refused, as the protocol asks of an agent
   that does not advertise them). Draft-only parts (fork, rewind, status, archive) are not implemented.
 

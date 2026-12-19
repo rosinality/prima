@@ -173,7 +173,7 @@ fn update_for(e: &Event, current: &Mutex<String>) -> Option<Value> {
         }),
         Event::Reported(id) => text("agent_thought_chunk", &format!("[prima] subagent {id} reported; its report goes with the next message\n")),
         Event::Meter(_) | Event::TurnEnd { .. } | Event::Subagents(_) => return None,
-        Event::Inserted(_) | Event::Usage { .. } | Event::Compaction { .. } => return None,
+        Event::Inserted(_) | Event::Usage { .. } | Event::Compaction { .. } | Event::Output { .. } | Event::Exited { .. } => return None,
     })
 }
 
@@ -474,6 +474,7 @@ pub(crate) async fn open(server: &Server, params: &Value, load: bool, v2: bool) 
     }
     if let Some(st) = &state {
         *st.reply_id.lock().unwrap() = Some(agent.reply_id_handle());
+        *st.running_call.lock().unwrap() = Some(agent.running_call_handle());
     }
     let (inbox, limits) = (agent.inbox(), agent.limits_handle());
     let live = Arc::new(Live { agent: Arc::new(tokio::sync::Mutex::new(agent)), cancel: Default::default(), inbox, limits, v2: state });

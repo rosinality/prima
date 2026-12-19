@@ -1445,3 +1445,62 @@ fn the_acp_2_schema_check_rejects_what_it_should() {
         assert!(r.is_err(), "accepted {bad}");
     }
 }
+
+#[test]
+fn acp_2_streams_output_cancels_one_command_and_reports_the_changes() {
+    if !prima_core::sandbox::available() {
+        return eprintln!("no sandbox on this system; skipped");
+    }
+    let (port, seen_requests) = serve(|body, _| {
+        let last = body["messages"].as_array().unwrap().last().unwrap().to_string();
+        if last.contains("tool_result") {
+            sse(&[json!({"type": "text", "text": "after the command"})], "end_turn")
+        } else if last.contains("count slowly") {
+            sse(&[json!({"type": "tool_use", "id": "s1",
+                "input": {"command": "for i in 1 2 3; do echo line$i; sleep 0.4; done; echo made > made.txt"}})], "tool_use")
+        } else {
+            sse(&[json!({"type": "tool_use", "id": "w1", "input": {"command": "echo waiting; sleep 30"}})], "tool_use")
+        }
+    });
+    let (_root, home, work) = setup(port);
+    let schema = Schema::load();
+    let mut c = Acp2::start(&home, &[]);
+    let sid = c.call("session/new", json!({"cwd": work}))["result"]["sessionId"].as_str().unwrap().to_string();
+
+    // Output arrives while the command runs; its terminal ends with the exit code; the turn ends with the changes.
+    let at = c.mark();
+    c.call("session/prompt", json!({"sessionId": sid, "prompt": [{"type": "text", "text": "count slowly"}]}));
+    c.idle_since(at);
+    let ups = c.updates(&sid);
+    let pos = |f: &dyn Fn(&Value) -> bool| ups.iter().position(f);
+    let first_chunk = pos(&|u| u["sessionUpdate"] == "terminal_output_chunk" && u["terminalId"] == "t-s1").expect("output chunks");
+    let done = pos(&|u| u["sessionUpdate"] == "tool_call_update" && u["toolCallId"] == "s1" && u["status"] == "completed").unwrap();
+    assert!(first_chunk < done);
+    let chunks: Vec<&Value> = ups.iter().filter(|u| u["sessionUpdate"] == "terminal_output_chunk").collect();
+    assert!(chunks.len() >= 2, "the output came in pieces as it was written: {chunks:?}");
+    use base64::Engine;
+    let all: String = chunks.iter().map(|u| String::from_utf8(base64::engine::general_purpose::STANDARD.decode(u["data"].as_str().unwrap()).unwrap()).unwrap()).collect();
+    assert_eq!(all, "line1\nline2\nline3\n");
+    assert!(ups.iter().any(|u| u["sessionUpdate"] == "terminal_update" && u["exitStatus"]["exitCode"] == 0));
+    let diff = ups.iter().find(|u| u["kind"] == "edit").expect("the turn's changes");
+    let made = work.join("made.txt").display().to_string();
+    assert_eq!(diff["content"][0]["changes"], json!([{"operation": "add", "path": made}]));
+    assert!(diff["content"][0]["patch"]["text"].as_str().unwrap().contains(&format!("+++ {made}")), "{diff}");
+
+    // One command cancelled: it stops, and the turn goes on without it.
+    let at = c.mark();
+    c.call("session/prompt", json!({"sessionId": sid, "prompt": [{"type": "text", "text": "wait"}]}));
+    c.update_since(at, |u| u["sessionUpdate"] == "terminal_output_chunk" && u["terminalId"] == "t-w1");
+    let r = c.call("tool_call/cancel", json!({"sessionId": sid, "toolCallId": "w1"}));
+    assert_eq!(r["result"], json!({}), "{r}");
+    let cancelled = c.update_since(at, |u| u["toolCallId"] == "w1" && u["status"] == "cancelled");
+    assert!(cancelled["params"]["update"]["content"].to_string().contains("interrupted"));
+    let idle = c.idle_since(at);
+    assert_eq!(idle["params"]["update"]["stopReason"], "end_turn", "the turn was not cancelled");
+    assert!(c.updates(&sid).iter().any(|u| u["content"]["text"] == "after the command"));
+    let last = seen_requests.lock().unwrap().last().unwrap().body["messages"].to_string();
+    assert!(last.contains("interrupted by the person"), "the model was told: {last}");
+    let r = c.call("tool_call/cancel", json!({"sessionId": sid, "toolCallId": "w1"}));
+    assert_eq!(r["error"]["code"], -32602, "nothing to cancel any more");
+    schema.check_all(&c.acp.seen, &c.calls);
+}

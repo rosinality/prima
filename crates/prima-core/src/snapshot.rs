@@ -170,6 +170,34 @@ impl Snapshots {
         self.git(&args)
     }
 
+    /// What changed from *from* to the working directory now: each file as (add|delete|modify|move, absolute
+    /// path, absolute old path for a move), and the patch, with absolute paths and no `a/` `b/` prefixes.
+    pub fn changes(&self, from: &str) -> Result<(Vec<Change>, String)> {
+        let now = self.take()?;
+        let root = self.workdir.display().to_string();
+        let abs = |p: &str| format!("{root}/{p}");
+        let fields = self.git_z(&["diff-tree", "-r", "-z", "-M", "--name-status", from, &now])?;
+        let mut out = Vec::new();
+        let mut it = fields.into_iter();
+        while let Some(status) = it.next() {
+            let op = match status.chars().next() {
+                Some('A') => "add",
+                Some('D') => "delete",
+                Some('R') => "move",
+                _ => "modify",
+            };
+            if op == "move" {
+                let (old, new) = (it.next().unwrap_or_default(), it.next().unwrap_or_default());
+                out.push((op.to_string(), abs(&new), Some(abs(&old))));
+            } else {
+                out.push((op.to_string(), abs(&it.next().unwrap_or_default()), None));
+            }
+        }
+        let (src, dst) = (format!("--src-prefix={root}/"), format!("--dst-prefix={root}/"));
+        let patch = self.git(&["diff", "--no-ext-diff", "--no-textconv", "--no-color", "-M", &src, &dst, from, &now])?;
+        Ok((out, patch))
+    }
+
     /// Put the working directory back as it was at *tree*. Files the snapshot has are written back; files made
     /// since are removed, unless the snapshot's own ignore rules exclude them (they may have been there, unseen).
     /// Returns the tree of the state that was replaced, and how many files were written and removed.
@@ -224,6 +252,9 @@ impl Snapshots {
 pub fn records_path(state_dir: &Path) -> PathBuf {
     state_dir.join("snapshots.jsonl")
 }
+
+/// A changed file: (add|delete|modify|move, absolute path, absolute old path for a move).
+pub type Change = (String, String, Option<String>);
 
 pub fn records(state_dir: &Path) -> Vec<Record> {
     std::fs::read_to_string(records_path(state_dir))

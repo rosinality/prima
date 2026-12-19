@@ -78,6 +78,40 @@ pub struct Run<'a> {
     pub session_dir: &'a Path,
     /// Answers the command's requests to prima itself (a subagent), on an inherited pair of pipes.
     pub broker: Option<std::sync::Arc<dyn crate::broker::Broker>>,
+    /// Told the output as it is written, for an interface that shows it live.
+    pub on_output: Option<OutputFn>,
+}
+
+pub type OutputFn = std::sync::Arc<dyn Fn(&[u8]) + Send + Sync>;
+
+/// Read what is added to *path* every 100 ms and hand it on; returns when *stop* is cancelled, after a last read.
+async fn tail(path: PathBuf, on_output: OutputFn, stop: CancellationToken) {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    let Ok(mut f) = tokio::fs::File::open(&path).await else { return };
+    let mut pos = 0u64;
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let last = stop.is_cancelled();
+        loop {
+            if f.seek(std::io::SeekFrom::Start(pos)).await.is_err() {
+                return;
+            }
+            match f.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    pos += n as u64;
+                    on_output(&buf[..n]);
+                }
+            }
+        }
+        if last {
+            return;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+            _ = stop.cancelled() => {}
+        }
+    }
 }
 
 pub async fn run(r: Run<'_>, cancel: &CancellationToken) -> Result<Outcome> {
@@ -181,6 +215,8 @@ pub async fn run(r: Run<'_>, cancel: &CancellationToken) -> Result<Outcome> {
         (Some(b), Some((rq, rp))) => Some(tokio::spawn(async move { crate::broker::serve(b.as_ref(), rq, rp).await })),
         _ => None,
     };
+    let tail_stop = CancellationToken::new();
+    let tailing = r.on_output.clone().map(|f| tokio::spawn(tail(r.output_file.clone(), f, tail_stop.clone())));
     let deadline = tokio::time::sleep(Duration::from_secs(r.timeout_s));
     tokio::pin!(deadline);
     let mut done = false;
@@ -194,6 +230,10 @@ pub async fn run(r: Run<'_>, cancel: &CancellationToken) -> Result<Outcome> {
         && let Some(s) = &serving
     {
         s.abort();
+    }
+    tail_stop.cancel();
+    if let Some(t) = tailing {
+        let _ = t.await;
     }
     if done {
         // The command ended; what it left running goes on in the sandbox until it ends too (or prima does).
@@ -241,6 +281,7 @@ mod tests {
             session_dir: d.path(),
             secret_envs: &[],
             broker: None,
+            on_output: None,
         };
         run(r, &CancellationToken::new()).await.unwrap()
     }
@@ -281,11 +322,41 @@ mod tests {
                 session_dir: d.path(),
                 secret_envs: &[],
                 broker: Some(std::sync::Arc::new(Echo)),
+                on_output: None,
             };
             let o = run(r, &CancellationToken::new()).await.unwrap();
             assert_eq!(o.exit_code, Some(0), "{profile:?}: {}", o.shown);
             assert!(o.shown.contains(r#"heard \"hi\""#) && o.shown.contains("heard 2"), "{profile:?}: {}", o.shown);
         }
+    }
+
+    #[tokio::test]
+    async fn output_is_told_as_it_is_written() {
+        let d = tempfile::tempdir().unwrap();
+        let p = paths(d.path());
+        let sb = SandboxConfig::default();
+        let got: std::sync::Arc<std::sync::Mutex<Vec<(f64, String)>>> = Default::default();
+        let (g, start) = (got.clone(), Instant::now());
+        let r = Run {
+            command: "echo one; sleep 0.5; echo two",
+            timeout_s: 10,
+            profile: Profile::None,
+            paths: &p,
+            sandbox: &sb,
+            output_file: d.path().join("out.txt"),
+            max_chars: 100,
+            session_dir: d.path(),
+            secret_envs: &[],
+            broker: None,
+            on_output: Some(std::sync::Arc::new(move |b: &[u8]| {
+                g.lock().unwrap().push((start.elapsed().as_secs_f64(), String::from_utf8_lossy(b).into()))
+            })),
+        };
+        run(r, &CancellationToken::new()).await.unwrap();
+        let got = got.lock().unwrap();
+        let all: String = got.iter().map(|(_, s)| s.as_str()).collect();
+        assert_eq!(all, "one\ntwo\n");
+        assert!(got[0].1 == "one\n" && got[0].0 < 0.4, "the first line came before the command ended: {got:?}");
     }
 
     #[tokio::test]

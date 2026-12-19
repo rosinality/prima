@@ -689,6 +689,7 @@ mod tests {
                 session_dir: &f.paths.context_dir,
                 secret_envs: &[],
                 broker: None,
+                on_output: None,
             },
             &tokio_util::sync::CancellationToken::new(),
         ))
