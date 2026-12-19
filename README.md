@@ -587,3 +587,8 @@ cargo clippy --workspace --all-targets
 ```
 
 The model-facing prompt is `crates/prima-core/src/prompt.md`, adapted from Freehand's (MIT).
+
+## License
+
+MIT (see `LICENSE`). The model's prompt is adapted from Freehand's (MIT, Microsoft), and the tests carry copies of
+the Agent Client Protocol's schema (Apache-2.0): see `THIRD_PARTY_NOTICES.md`.
